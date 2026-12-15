@@ -177,7 +177,7 @@ export function createEditorBridge(editor: any, options: any) {
     pending.delete(patchId);
     options.onPending?.(Array.from(pending.values()));
     try {
-      await apply(patch);
+      await apply({ ...patch, expectInsert: undefined });
     } catch {
       await ack(patchId, 'REJECTED');
     }
