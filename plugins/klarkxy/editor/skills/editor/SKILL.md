@@ -14,7 +14,7 @@ description: 在侧边栏 Editor 协同编辑器中起草、续写、润色、�
 严禁绕过 MCP 直接用文件工具硬改正在打开的 `.md`。
 
 ### 续写 / 插入新段落 → `doc_insert`
-- 默认传 `targetBlockId: <cursor_block>`、`position: "after"`；空文档或文末追加传 `position: "end"`。
+- 默认传 `targetBlockId: <cursor_block>`、`position: "after"` 和 `baseRev`；空文档或文末追加传 `position: "end"`。
 - **长文渐进落稿铁律**：续写超过 300 字时，每次只写 1～2 个自然段就调用一次 `doc_insert`，连调多次让文字渐进上屏，不要攒上千字一次性调用。
 
 ### 错别字校对 / 标点修正 / 局部换词 → `doc_edit_text`
