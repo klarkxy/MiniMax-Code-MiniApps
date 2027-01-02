@@ -643,8 +643,8 @@ function toastLocked(partial = false) {
 function syncTrackDisabledUI(id) {
   const on = isTrackEnabled(id);
   const solo = state.soloId === id;
-  const head = els.trackHeaders.querySelector(`.track-head[data-track="${id}"]`);
-  const row = els.tracks.querySelector(`.track[data-track="${id}"]`);
+  const head = findByTrackAttr(els.trackHeaders, ".track-head", id);
+  const row = findByTrackAttr(els.tracks, ".track", id);
   if (head) {
     head.classList.toggle("disabled", !on);
     head.classList.toggle("solo", solo);
@@ -1032,6 +1032,18 @@ function escapeHtml(s) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+function safeColorInputValue(value, fallback = "#000000") {
+  const s = typeof value === "string" ? value.trim() : "";
+  return /^#[0-9a-f]{6}$/i.test(s) ? s : fallback;
+}
+function findByTrackAttr(root, selector, id) {
+  if (!root) return null;
+  const target = String(id ?? "");
+  for (const el of root.querySelectorAll(selector)) {
+    if (el.dataset.track === target) return el;
+  }
+  return null;
 }
 function fmt(t) {
   t = Math.max(0, t);
@@ -5231,7 +5243,8 @@ function rebuildClips() {
     x.start < c.start + c.duration && c.start < x.start + x.duration);   // hidden while it cuts that clip
   for (const c of project.clips) {
     const tr = trackOf(c); if (!tr) continue;
-    const row = els.tracks.querySelector(`[data-track="${c.track}"]`);
+    const row = findByTrackAttr(els.tracks, ".track", c.track);
+    if (!row) continue;
     const div = document.createElement("div");
     div.className = `clip c-${c.kind}` +
       (state.selIds.has(c.id) ? " selected" : "") + (c.id === state.selId ? " primary" : "") +
@@ -5292,7 +5305,7 @@ function paintSilences() {
   if (s.sig !== silenceSig()) { state.silence = null; return; }   // the timeline moved on: they no longer line up
   const lanes = new Set(withLinked(project.clips.filter((c) => s.ids.includes(c.id))).map((c) => c.track));
   for (const id of lanes) {
-    const row = els.tracks.querySelector(`[data-track="${id}"]`);
+    const row = findByTrackAttr(els.tracks, ".track", id);
     if (!row) continue;
     for (const sp of s.spans) {
       const el = document.createElement("div");
@@ -5315,7 +5328,7 @@ function paintAudioOverlaps() {
   }
   for (const [trackId, clips] of byTrack) {
     if (clips.length < 2) continue;
-    const row = els.tracks.querySelector(`[data-track="${trackId}"]`);
+    const row = findByTrackAttr(els.tracks, ".track", trackId);
     if (!row) continue;
     const intervals = [];
     for (let i = 0; i < clips.length; i++) {
@@ -6802,7 +6815,7 @@ function clipStatusBar(c) {
     b("disable", disabled, disabled ? "Disabled" : "Enabled",
       disabled ? "Hidden from preview and export — click to enable (Shift+E)" : "Click to disable: hide from preview and export without deleting (Shift+E)") +
     b("lock", locked, locked ? "Locked" : "Unlocked",
-      locked ? (c.locked === true ? "Click to unlock" : `Locked by track ${c.track} or a linked clip`) : "Click to lock — nothing can move or change it") +
+      locked ? (c.locked === true ? "Click to unlock" : `Locked by track ${escapeHtml(c.track)} or a linked clip`) : "Click to lock — nothing can move or change it") +
     ((linked || canLink) ? b("link", linked, linked ? "Linked" : "Unlinked",
       linked ? "Video and audio move together — click to unlink (Ctrl/Cmd+L)" : "Click to relink with its audio (select both, Ctrl/Cmd+L)") : "") +
     `</div>`;
@@ -6874,7 +6887,7 @@ function renderInspector(lite) {
   // track matte: the mode, and the track it comes from (auto = the video track above)
   const matteRows = () => {
     const others = videoTrackIds().filter((id) => id !== c.track), auto = Mask.matteTrackFor({ ...c, props: { matte: "alpha" } }, videoTrackIds());
-    const opts = (cur) => [`<option value="" ${!cur ? "selected" : ""}>Above (${auto || "none"})</option>`, ...others.map((id) => `<option value="${id}" ${cur === id ? "selected" : ""}>${id}</option>`)].join("");
+    const opts = (cur) => [`<option value="" ${!cur ? "selected" : ""}>Above (${escapeHtml(auto || "none")})</option>`, ...others.map((id) => `<option value="${escapeHtml(id)}" ${cur === id ? "selected" : ""}>${escapeHtml(id)}</option>`)].join("");
     return row(T("Track matte"), `<select data-k="matte">${["none", ...Mask.MATTES].map((o) => `<option value="${o}" ${(p.matte || "none") === o ? "selected" : ""}>${enumLabel("matte", o)}</option>`).join("")}</select>`, "matte")
       + (p.matte ? row(T("Matte track"), `<select data-k="matteTrack">${opts(p.matteTrack)}</select>`, "matteTrack")
         + (clipMatte(c) ? "" : `<div class="insp-note">${T("No video track above to take the matte from — pick one.")}</div>`) : "");
@@ -6945,7 +6958,7 @@ function renderInspector(lite) {
   }
   if (c.kind === "video" || c.kind === "image") {
     html += `<div class="insp-section"><h3>${T("Keying / Cut-out")}</h3>
-      ${row(T("Key color"), `<input type="color" data-k="chromaKey" value="${p.chromaKey || "#00ff00"}">
+      ${row(T("Key color"), `<input type="color" data-k="chromaKey" value="${safeColorInputValue(p.chromaKey, "#00ff00")}">
         <button class="btn tiny${p.chromaKey ? "" : " toggle on"}" data-action="keyoff" title="${T("Disable chroma key")}">off</button>`, "", "chromaKey")}
       ${slider("chromaTolerance", 0, 100, 1, p.chromaTolerance)}
       ${slider("chromaSoftness", 0, 100, 1, p.chromaSoftness)}
@@ -6997,7 +7010,7 @@ function renderInspector(lite) {
     const lanes = audioTrackIds().filter((id) => id !== c.track);
     html += `<div class="insp-section"><h3>${T("Auto-duck")}</h3>
       ${row(T("Under"), `<select data-duck-under title="${T("Lower this clip wherever there is sound on these tracks (dialogue / VO)")}">
-        <option value="">${T("All other audio tracks")}</option>${lanes.map((id) => `<option value="${id}">${id}</option>`).join("")}</select>`)}
+        <option value="">${T("All other audio tracks")}</option>${lanes.map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`).join("")}</select>`)}
       ${row(T("Amount"), `<span class="insp-ctrls"><input type="number" data-duck-amount min="-40" max="-1" step="1" value="${duckAmount()}" title="${T("How far to dip, dB")}" style="max-width:64px"> dB
         <button type="button" class="btn tiny" data-duck-run title="${T("Write duck keyframes on the selected clips")}">${T("Apply")}</button>
         ${duckN ? `<button type="button" class="btn tiny" data-duck-clear title="${T("Remove the ducking")}">${T("Clear")}</button>` : ""}</span>`)}
@@ -7025,10 +7038,10 @@ function renderInspector(lite) {
   </div>`;
   if (c.kind === "text") {
     const fontGroup = (label, fonts) => fonts.length
-      ? `<optgroup label="${label}">${fonts.map((f) => `<option ${f === p.font ? "selected" : ""}>${f}</option>`).join("")}</optgroup>` : "";
+      ? `<optgroup label="${escapeHtml(label)}">${fonts.map((f) => `<option value="${escapeHtml(f)}" ${f === p.font ? "selected" : ""}>${escapeHtml(f)}</option>`).join("")}</optgroup>` : "";
     const known = [...SYSTEM_FONTS, ...runtime.customFonts, ...GOOGLE_FONTS, ...runtime.googleLoaded];
     html += `<div class="insp-section"><h3>${T("Text")}</h3>
-      ${row(T("Content"), `<textarea data-k="text">${p.text}</textarea>`, "", "text")}
+      ${row(T("Content"), `<textarea data-k="text">${escapeHtml(p.text)}</textarea>`, "", "text")}
       ${row(hasTextBox(p) && p.boxFit ? T("Max size") : T("Font size"),
         `<input type="range" data-k="fontSize" min="12" max="300" step="1" value="${fmtInspNum(p.fontSize, 1)}" title="${T("Ctrl/Cmd-click: reset to default")}">
          <span class="val" data-val="fontSize" data-unit="px">${fmtInspNum(p.fontSize, 1)}px</span>`, "fontSize")}
@@ -7037,8 +7050,8 @@ function renderInspector(lite) {
         <input type="number" data-k="boxH" min="0" step="1" value="${p.boxH || 0}" title="${T("Height in px (0 = no box — hug content)")}" style="max-width:64px">
       </span>`, "", "boxW,boxH")}
       ${hasTextBox(p) ? check(T("Scale to fit"), "boxFit", !!p.boxFit) : ""}
-      ${row(T("Color"), `<span class="insp-ctrls"><input type="color" data-k="color" value="${p.color}">
-                      <input type="color" data-k="color2" value="${p.color2 || p.color}" title="${T("Gradient bottom color")}">
+      ${row(T("Color"), `<span class="insp-ctrls"><input type="color" data-k="color" value="${safeColorInputValue(p.color, "#ffffff")}">
+                      <input type="color" data-k="color2" value="${safeColorInputValue(p.color2, safeColorInputValue(p.color, "#ffffff"))}" title="${T("Gradient bottom color")}">
                       <button class="btn tiny${p.color2 ? "" : " toggle on"}" data-action="grad-off" title="${T("Disable gradient")}">flat</button></span>`, "", "color,color2")}
       ${sel(T("Align"), "align", ["left", "center", "right", "justify"], p.align, "align")}
       ${hasTextBox(p) ? sel(T("V-align"), "vAlign", ["top", "middle", "bottom"], p.vAlign || "middle", "vAlign") : ""}
@@ -7049,7 +7062,7 @@ function renderInspector(lite) {
         ${fontGroup("System", SYSTEM_FONTS)}
         ${fontGroup("Library fonts", runtime.customFonts)}
         ${fontGroup("Google fonts", [...new Set([...GOOGLE_FONTS, ...runtime.googleLoaded])])}
-        ${known.includes(p.font) ? "" : `<option selected>${p.font}</option>`}
+        ${known.includes(p.font) ? "" : `<option value="${escapeHtml(p.font)}" selected>${escapeHtml(p.font)}</option>`}
       </select>`, "", "font")}
       ${row(T("Google font"), `<input type="text" data-gfont placeholder="${T("Type any Google Font name…")}">
         <button class="btn tiny" data-action="gfont-load">${T("Load")}</button>`)}
@@ -7062,12 +7075,12 @@ function renderInspector(lite) {
     </div>
     <div class="insp-section"><h3>${T("Text style")}</h3>
       ${slider("strokeWidth", 0, 20, 0.5, p.strokeWidth, "px")}
-      ${row(T("Stroke col."), `<input type="color" data-k="strokeColor" value="${p.strokeColor}">`, "", "strokeColor")}
-      ${row(T("Bg color"), `<input type="color" data-k="bgColor" value="${p.bgColor}">`, "", "bgColor")}
+      ${row(T("Stroke col."), `<input type="color" data-k="strokeColor" value="${safeColorInputValue(p.strokeColor, "#000000")}">`, "", "strokeColor")}
+      ${row(T("Bg color"), `<input type="color" data-k="bgColor" value="${safeColorInputValue(p.bgColor, "#000000")}">`, "", "bgColor")}
       ${slider("bgOpacity", 0, 1, 0.05, p.bgOpacity)}
       ${slider("textShadow", 0, 40, 1, p.textShadow)}
       ${slider("glow", 0, 100, 1, p.glow)}
-      ${row(T("Glow color"), `<input type="color" data-k="glowColor" value="${p.glowColor || p.color}">
+      ${row(T("Glow color"), `<input type="color" data-k="glowColor" value="${safeColorInputValue(p.glowColor, safeColorInputValue(p.color, "#ffffff"))}">
         <button class="btn tiny${p.glowColor ? "" : " toggle on"}" data-action="glow-auto" title="${T("Glow uses the text color")}">auto</button>`, "", "glowColor")}
     </div>
     <div class="insp-section"><h3>${T("Title & caption")}</h3>
@@ -7078,6 +7091,10 @@ function renderInspector(lite) {
     </div>`;
   }
   els.inspector.innerHTML = html;
+  if (c.kind === "text") {
+    const textInput = els.inspector.querySelector('textarea[data-k="text"]');
+    if (textInput) textInput.value = String(p.text ?? "");
+  }
   inspSyncStamp = inspStampNow(); // full rebuild already reflects this state
   els.inspector.querySelectorAll("label.insp-reset[data-reset]").forEach((lab) => {
     lab.addEventListener("click", (e) => {
@@ -9235,9 +9252,9 @@ function renderMixer() {
     s.dataset.strip = id;
     if (color) s.style.setProperty("--strip-color", color);
     s.innerHTML = `
-      <div class="mix-name" title="${isMaster ? "Master bus — everything you hear and export" : isBus ? `Submix bus ${id} — double-click to rename` : `Track ${id}`}">${escapeHtml(label)}</div>
+      <div class="mix-name" title="${isMaster ? "Master bus — everything you hear and export" : isBus ? `Submix bus ${escapeHtml(id)} — double-click to rename` : `Track ${escapeHtml(id)}`}">${escapeHtml(label)}</div>
       ${!isMaster && !isBus ? `<select class="mix-out" title="${T("Where this track goes: the master, or a submix bus")}"><option value="">${T("→ Master")}</option>${buses.map((b) =>
-        `<option value="${b.id}">→ ${escapeHtml(busLabel(b))}</option>`).join("")}</select>` : ""}
+        `<option value="${escapeHtml(b.id)}">→ ${escapeHtml(busLabel(b))}</option>`).join("")}</select>` : ""}
       ${isMaster ? `<div class="mix-pan-row mix-lufs" title="${T("Momentary loudness of the mix (post-fader)")}">${T("— LUFS")}</div>`
         : `<div class="mix-pan-row"><input type="range" class="mix-pan" min="-1" max="1" step="0.01" title="${T("Track pan — double-click: center")}"><span class="mix-pan-val"></span></div>`}
       <div class="mix-body">
@@ -9245,7 +9262,7 @@ function renderMixer() {
         <input type="range" class="mix-fader" min="0" max="1" step="0.001" title="${isMaster ? "Master" : "Track"} fader — double-click: 0 dB">
       </div>
       <input type="text" class="mix-db" spellcheck="false" title="${T("Type a level in dB (e.g. -6, +2, -inf)")}">
-      <button type="button" class="mix-fx" title="${isMaster ? "Master" : isBus ? `Bus ${id}` : `Track ${id}`} effects">FX</button>
+      <button type="button" class="mix-fx" title="${isMaster ? "Master" : isBus ? `Bus ${escapeHtml(id)}` : `Track ${escapeHtml(id)}`} effects">FX</button>
       ${isMaster ? "" : isBus ? `<div class="mix-btns"><button type="button" class="mix-m" title="${T("Mute the bus")}">M</button><button type="button" class="mix-x" title="${T("Remove the bus — its tracks go back to the master")}">✕</button></div>`
         : `<div class="mix-btns"><button type="button" class="mix-m" title="${T("Mute (track output on/off)")}">M</button><button type="button" class="mix-s" title="${T("Solo")}">S</button></div>`}`;
     s.querySelector(".mix-fx").addEventListener("click", () => { mixerState.fxTarget = id; renderMixer(); });
@@ -9514,7 +9531,7 @@ function renderMixerFx(root, id) {
   if (!isMaster && !t) { mixerState.fxTarget = null; renderMixer(); return; }
   root.innerHTML = `<div class="mixer-fx">
     <div class="mixer-fx-head"><button type="button" class="btn tiny" data-fx-back>${T("← Mixer")}</button>
-      <span>${isMaster ? "Master" : id} effects</span></div>
+      <span>${isMaster ? "Master" : escapeHtml(id)} effects</span></div>
     <div class="mixer-fx-body">${fxEditorHtml(isMaster ? masterFx() : t.fx, state.time)}</div></div>`;
   root.querySelector("[data-fx-back]").addEventListener("click", () => { mixerState.fxTarget = null; renderMixer(); });
   bindFxEditor(root, () => isMaster ? masterFx() : t.fx, (fx) => {
@@ -11699,7 +11716,7 @@ function compSectionHtml(c, row) {
     ${row(T("Comp"), `<span class="insp-ctrls"><input type="text" data-comp-name value="${escapeHtml(comp.name)}" maxlength="80" title="${T("The composition's name (every clip using it shows it)")}"> <button type="button" class="btn tiny" data-comp-open title="${T("Open it on the timeline (or double-click the clip)")}">${T("Open")}</button></span>`)}
     ${row(T("Size"), `<span class="insp-ctrls"><input type="number" data-comp-w min="16" max="8192" value="${comp.width}" style="max-width:72px"> × <input type="number" data-comp-h min="16" max="8192" value="${comp.height}" style="max-width:72px"></span>`)}
     ${row(T("Length (s)"), `<input type="number" data-comp-dur min="0.05" step="0.01" value="${comp.duration}">`)}
-    ${row(T("Background"), `<span class="insp-ctrls"><input type="color" data-comp-bg value="${comp.background || "#000000"}"><button type="button" class="btn tiny${comp.background ? "" : " toggle on"}" data-comp-bgoff title="${T("Transparent: what is under the comp clip shows through")}">${T("None")}</button></span>`)}
+    ${row(T("Background"), `<span class="insp-ctrls"><input type="color" data-comp-bg value="${safeColorInputValue(comp.background, "#000000")}"><button type="button" class="btn tiny${comp.background ? "" : " toggle on"}" data-comp-bgoff title="${T("Transparent: what is under the comp clip shows through")}">${T("None")}</button></span>`)}
     <p class="cl-note">${T("The clip shows the comp from its In point ({s} s). Every clip using this comp changes when you edit it.", { s: (+c.in || 0).toFixed(2) })}</p>
   </div>`;
 }
@@ -11849,8 +11866,8 @@ function templateSectionHtml(c, row) {
   const fields = (tpl.fields || []).map((f) => {
     const v = Tpl.fieldValue(comp, f), label = escapeHtml(templateFieldLabel(tpl, f));
     if (f.type === "text") return row(label, `<textarea data-tf="${escapeHtml(f.key)}" rows="${String(v || "").length > 28 ? 2 : 1}" maxlength="2000">${escapeHtml(v || "")}</textarea>`);
-    if (f.type === "color") return row(label, `<input type="color" data-tf="${escapeHtml(f.key)}" value="${/^#[0-9a-f]{6}/i.test(v || "") ? v.slice(0, 7) : "#ffffff"}">`);
-    return row(label, `<select data-tf="${escapeHtml(f.key)}" title="${T("Import your picture (or drop it in the bin), then pick it here")}">${pics.map((m) => `<option value="${m.id}" ${m.id === v ? "selected" : ""}>${escapeHtml(m.name)}</option>`).join("")}</select>`);
+    if (f.type === "color") return row(label, `<input type="color" data-tf="${escapeHtml(f.key)}" value="${safeColorInputValue(v, "#ffffff")}">`);
+    return row(label, `<select data-tf="${escapeHtml(f.key)}" title="${T("Import your picture (or drop it in the bin), then pick it here")}">${pics.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === v ? "selected" : ""}>${escapeHtml(m.name)}</option>`).join("")}</select>`);
   }).join("");
   const sameShape = Math.abs(comp.width / comp.height - project.width / project.height) < 0.01;
   return `<div class="insp-section" data-tpl-section><h3>${T("Template")}</h3>
@@ -12991,7 +13008,7 @@ function trackSectionHtml(c) {
     html += `<div class="cl-row"><button type="button" class="btn tiny" data-tact="back" ${run ? "disabled" : ""} title="${T("Track from the playhead back to the clip's start")}">${T("◀ Track back")}</button>
         <button type="button" class="btn tiny" data-tact="fwd" ${run ? "disabled" : ""} title="${T("Track from the playhead to the clip's end")}">${T("Track on ▶")}</button>
         <button type="button" class="btn tiny" data-tact="del" title="${T("Delete this track (what follows it keeps its keys)")}">${T("Delete")}</button></div>
-      <div class="insp-row"><label title="${T("A clip to pin to this track")}">${T("Attach")}</label><select data-tattach title="${T("A clip to pin to this track")}"><option value="">${T("Pick a clip…")}</option>${others.map((x) => `<option value="${x.id}">${escapeHtml(x.track + " · " + (x.kind === "text" ? (x.props.text || "").split("\n")[0] : x.name || x.kind))}</option>`).join("")}</select></div>
+      <div class="insp-row"><label title="${T("A clip to pin to this track")}">${T("Attach")}</label><select data-tattach title="${T("A clip to pin to this track")}"><option value="">${T("Pick a clip…")}</option>${others.map((x) => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.track + " · " + (x.kind === "text" ? (x.props.text || "").split("\n")[0] : x.name || x.kind))}</option>`).join("")}</select></div>
       <div class="cl-row"><button type="button" class="btn tiny" data-tact="attach" ${others.length ? "" : "disabled"} title="${T("Key the clip's position (and scale / rotation when those are on) so it rides on the track, keeping where it is at the playhead")}">${T("Attach to the track")}</button></div>
       <p class="cl-note">${S.length} samples, ${S[0][0].toFixed(2)}–${S[S.length - 1][0].toFixed(2)} s of the clip. Attaching writes keyframes — edit them like any others.</p>`;
   }
@@ -13642,7 +13659,7 @@ function parentCandidates(c) {
 const clipShortLabel = (x) => x.track + " · " + (x.kind === "text" ? (x.props.text || "").split("\n")[0] : x.name || x.kind);
 function parentRowHtml(c) {
   const cands = parentCandidates(c), cur = c.parent && getClip(c.parent);
-  const opts = [`<option value="">${T("None")}</option>`, ...cands.map((x) => `<option value="${x.id}" ${x.id === c.parent ? "selected" : ""}>${escapeHtml(clipShortLabel(x))}${x.kind === "null" ? " (null)" : ""}</option>`)];
+  const opts = [`<option value="">${T("None")}</option>`, ...cands.map((x) => `<option value="${escapeHtml(x.id)}" ${x.id === c.parent ? "selected" : ""}>${escapeHtml(clipShortLabel(x))}${x.kind === "null" ? " (null)" : ""}</option>`)];
   if (c.parent && !cur) opts.push(`<option value="${escapeHtml(c.parent)}" selected>${T("Missing clip")}</option>`);
   return `<div class="insp-row"><label title="${T("Move, turn and scale with another clip (its opacity and effects are not inherited)")}">${T("Parent")}</label><select data-parent>${opts.join("")}</select></div>`;
 }
@@ -13759,7 +13776,7 @@ function shapeSectionHtml(c, p, row) {
         <input type="number" class="cp-num" data-sknum="${k}" step="${step}" value="${fmtG(now[k], step)}">${kbtn(k)}</div>`;
     };
     const color = (k, lab) => `<div class="insp-row"><label>${lab}</label><span class="insp-ctrls">
-        <input type="color" data-scolor="${k}" value="${now[k] && now[k] !== "none" ? now[k].slice(0, 7) : "#ffffff"}">
+        <input type="color" data-scolor="${k}" value="${safeColorInputValue(now[k], "#ffffff")}">
         ${btn(`data-snone="${k}"`, "None", `No ${lab.toLowerCase()}`, now[k] === "none")}${kbtn(k)}</span></div>`;
     const path = ui.sel, inGroup = path.length > 1, siblings = inGroup ? Motion.getItem(list, path.slice(0, -1)).items : list, i = path[path.length - 1];
     const own = Motion.OWN[raw.type];
@@ -14270,8 +14287,12 @@ function drawTextOnPath(c, p, local) {
   const fill = () => {
     if (!p.color2) return p.color || "#fff";
     const g = ctx2d.createLinearGradient(0, -size * 0.8, 0, size * 0.1);
-    g.addColorStop(0, p.color || "#fff"); g.addColorStop(1, p.color2);
-    return g;
+    try {
+      g.addColorStop(0, p.color || "#fff"); g.addColorStop(1, p.color2);
+      return g;
+    } catch {
+      return safeColorInputValue(p.color, "#ffffff");
+    }
   };
   // Lay out every line along the path (line i sits i line-heights below it), glyph by glyph,
   // remembering the glyph's word and line so the animations can group them.
@@ -14859,9 +14880,13 @@ function drawText(c, p, local) {
   const fillFor = (y) => {
     if (!p.color2) return p.color || "#fff";
     const g = ctx2d.createLinearGradient(0, y - size * 0.55, 0, y + size * 0.55);
-    g.addColorStop(0, p.color || "#fff");
-    g.addColorStop(1, p.color2);
-    return g;
+    try {
+      g.addColorStop(0, p.color || "#fff");
+      g.addColorStop(1, p.color2);
+      return g;
+    } catch {
+      return safeColorInputValue(p.color, "#ffffff");
+    }
   };
   const paint = (str, x, y, alpha = 1, rtl = false) => {
     if (alpha <= 0) return;
@@ -17143,7 +17168,7 @@ function renderBatchList() {
   ul.innerHTML = list.map((o) => {
     const sp = normalizeDelivery(o).spec, fr = deliveryFrame(sp), fps = sp.fps || projectFps();
     return `<li class="${o.on === false ? "off" : ""}" data-o="${escapeHtml(o.id)}">` +
-      `<input type="checkbox" data-o-on="${escapeHtml(o.id)}"${o.on === false ? "" : " checked"} aria-label="${T("Include {name}", { name: queueLabel(sp) })}">` +
+      `<input type="checkbox" data-o-on="${escapeHtml(o.id)}"${o.on === false ? "" : " checked"} aria-label="${escapeHtml(T("Include {name}", { name: queueLabel(sp) }))}">` +
       `<div class="bo-main"><b>${escapeHtml(deliveryFileName(sp, fps) + Delivery.CONTAINERS[sp.container].ext)}</b>` +
       `<span>${escapeHtml(queueLabel(sp))} · ${escapeHtml(Delivery.describe(sp, { width: fr.outW, height: fr.outH, fps }))}</span></div>` +
       `<button type="button" class="btn tiny" data-o-load="${escapeHtml(o.id)}" title="${T("Show these settings above")}">${T("Load")}</button>` +
