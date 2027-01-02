@@ -10,6 +10,7 @@
    address. The name itself stays in the Host header, in the TLS server name
    and in the certificate check. */
 "use strict";
+const crypto = require("crypto");
 const http = require("http");
 const https = require("https");
 const dns = require("dns");
@@ -37,7 +38,8 @@ const EXT_BY_MIME = {
 const FASTSTART_EXT = new Set([".mp4", ".mov", ".m4v"]);
 
 function safeName(name) {
-  return String(name).replace(/[^\w.\- ()\[\]]+/g, "_").slice(0, 120) || "file";
+  const out = String(name || "").replace(/[^\w.\- ()\[\]]+/g, "_").replace(/^[\s.]+/, "").trim();
+  return out.slice(0, 120) || "file";
 }
 /** Create `name` under dir with exclusive `wx`. On EEXIST, try name_1, name_2, …
  *  so two concurrent imports cannot both pick the same free path. */
@@ -303,27 +305,60 @@ function saveResponse(res, u, destDir, { signal, maxBytes }) {
   }
   return new Promise((resolve, reject) => {
     let bytes = 0;
+    let settled = false;
+    let finished = false;
+    let outClosed = false;
+    out.once("close", () => { outClosed = true; });
+    const onAbort = () => cleanup(Object.assign(new Error("aborted"), { code: "ABORT_ERR" }));
+    const detachSignal = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
     const cleanup = (err) => {
+      if (settled) return;
+      settled = true;
+      detachSignal();
       try { res.destroy(); } catch {}
-      try { out.destroy(); } catch {}
-      if (owned) try { fs.rmSync(target, { force: true }); } catch {}
-      reject(err);
+      const removeAndReject = () => {
+        if (owned) {
+          owned = false;
+          try { fs.rmSync(target, { force: true }); } catch {}
+        }
+        reject(err);
+      };
+      if (outClosed) {
+        removeAndReject();
+      } else {
+        out.once("close", removeAndReject);
+        try { out.destroy(); } catch {}
+      }
     };
     if (signal) {
       if (signal.aborted) return cleanup(Object.assign(new Error("aborted"), { code: "ABORT_ERR" }));
-      signal.addEventListener("abort", () => cleanup(Object.assign(new Error("aborted"), { code: "ABORT_ERR" })), { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
     }
     res.on("data", (chunk) => {
       bytes += chunk.length;
       if (bytes > maxBytes) cleanup(new Error("file too large"));
     });
     res.on("error", cleanup);
-    out.on("error", cleanup);
-    res.pipe(out);
-    out.on("finish", () => {
-      owned = false; // complete file belongs to the caller now
-      resolve({ target, name: path.basename(target) });
+    res.on("close", () => {
+      if (res.complete === false && !finished && !settled) cleanup(new Error("download interrupted"));
     });
+    out.on("error", cleanup);
+    out.on("finish", () => {
+      if (settled) return;
+      finished = true;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        owned = false; // complete file belongs to the caller now
+        detachSignal();
+        resolve({ target, name: path.basename(target) });
+      };
+      if (outClosed) done();
+      else out.once("close", done);
+    });
+    res.pipe(out);
   });
 }
 
@@ -367,14 +402,29 @@ function ffmpegAvailable() {
 function maybeFaststart(file) {
   if (!ffmpegAvailable() || !FASTSTART_EXT.has(path.extname(file).toLowerCase()))
     return Promise.resolve();
-  const tmp = file + ".fs" + path.extname(file);
+  const ext = path.extname(file);
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.fs${ext}`;
   return new Promise((resolve) => {
-    execFile("ffmpeg", ["-y", "-i", file, "-c", "copy", "-movflags", "+faststart", tmp],
-      { maxBuffer: 1 << 24 }, (err) => {
-        if (err) { try { fs.rmSync(tmp, { force: true }); } catch {} return resolve(); }
-        try { fs.rmSync(file); fs.renameSync(tmp, file); } catch { try { fs.rmSync(tmp, { force: true }); } catch {} }
-        resolve();
-      });
+    try {
+      execFile("ffmpeg", ["-y", "-i", file, "-c", "copy", "-movflags", "+faststart", tmp],
+        { maxBuffer: 1 << 24 }, (err) => {
+          if (err) { try { fs.rmSync(tmp, { force: true }); } catch {} return resolve(); }
+          try {
+            if (fs.existsSync(tmp) && fs.statSync(tmp).size > 0) {
+              fs.renameSync(tmp, file);
+            } else {
+              try { fs.rmSync(tmp, { force: true }); } catch {}
+            }
+          } catch {
+            // Preserve the original file whenever replacement fails; remove only tmp.
+            try { fs.rmSync(tmp, { force: true }); } catch {}
+          }
+          resolve();
+        });
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      resolve();
+    }
   });
 }
 

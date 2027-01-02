@@ -176,7 +176,8 @@ if (process.env.FABLECUT_NO_FS_WATCH !== "1") {
 
 /* ── Helpers ── */
 function safeName(name) {
-  return name.replace(/[^\w.\- ()\[\]]+/g, "_").slice(0, 120) || "file";
+  const out = String(name || "").replace(/[^\w.\- ()\[\]]+/g, "_").replace(/^[\s.]+/, "").trim();
+  return out.slice(0, 120) || "file";
 }
 function sendJSON(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -186,10 +187,39 @@ function sendJSON(res, code, obj) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
+    let settled = false;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      fn(arg);
+    };
     req.on("data", (c) => chunks.push(c));
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => finish(resolve, Buffer.concat(chunks)));
+    req.on("error", (err) => finish(reject, err));
+    req.on("aborted", () => finish(reject, new Error("request aborted")));
+    req.on("close", () => {
+      if (!req.complete) finish(reject, new Error("request aborted"));
+    });
   });
+}
+/** Claim a free filename under MEDIA_DIR with exclusive create (`wx`) so
+ *  concurrent uploads with the same name never race or overwrite each other. */
+function reserveMediaPath(dir, name) {
+  fs.mkdirSync(dir, { recursive: true });
+  const ext = path.extname(name), base = path.basename(name, ext);
+  let i = 0;
+  for (;;) {
+    const candidate = i === 0 ? name : `${base}_${i}${ext}`;
+    i++;
+    const target = path.join(dir, candidate);
+    try {
+      fs.closeSync(fs.openSync(target, "wx"));
+      return target;
+    } catch (e) {
+      if (e.code === "EEXIST") continue;
+      throw e;
+    }
+  }
 }
 /** Claim final + sibling `.part` paths with exclusive create (`wx`) so concurrent
  *  exports cannot pick the same free name before either file exists. */
@@ -943,21 +973,31 @@ async function handleRequest(req, res) {
      Only media files are taken: the folder is served from the editor's own
      origin, so an HTML page or a script dropped in here would run there. */
   if (p === "/api/upload" && req.method === "POST") {
+    let target = null;
+    let committed = false;
     try {
-      let name = safeName(url.searchParams.get("name") || "upload.bin");
+      const name = safeName(url.searchParams.get("name") || "upload.bin");
       if (!isMediaName(name)) {
         sendJSON(res, 400, { error: refuseMessage(name, "the upload") });
         return;
       }
-      let target = path.join(MEDIA_DIR, name);
-      let i = 1;
-      const ext = path.extname(name), base = path.basename(name, ext);
-      while (fs.existsSync(target)) target = path.join(MEDIA_DIR, `${base}_${i++}${ext}`);
+      target = reserveMediaPath(MEDIA_DIR, name);
       const body = await readBody(req);
-      fs.writeFileSync(target, body);
+      if (req.aborted || res.destroyed) throw new Error("upload aborted");
+      await fs.promises.writeFile(target, body);
       await faststart(target);
+      committed = true;
       sendJSON(res, 200, { ok: true, src: "/media/" + encodeURIComponent(path.basename(target)) });
-    } catch (e) { sendJSON(res, 500, { error: String(e) }); }
+    } catch (e) {
+      if (target && !committed) {
+        try { fs.rmSync(target, { force: true }); } catch {}
+      }
+      if (!res.headersSent && !res.destroyed) {
+        sendJSON(res, 500, { error: String(e) });
+      } else {
+        try { res.end(); } catch {}
+      }
+    }
     return;
   }
 
