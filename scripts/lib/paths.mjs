@@ -6,7 +6,10 @@ export function normalizePluginPath(value) {
   if (typeof value !== 'string' || !value.trim() || value.includes('\\')) {
     return { ok: false, reason: 'must be a plugin-relative path' };
   }
-  const withoutDot = value.trim().replace(/^\.\//u, '');
+  if (value !== value.trim()) {
+    return { ok: false, reason: 'must not have leading or trailing whitespace' };
+  }
+  const withoutDot = value.replace(/^\.\//u, '');
   const normalized = path.posix.normalize(withoutDot);
   const issue = portablePathIssue(normalized);
   if (issue) return { ok: false, reason: issue };
@@ -38,7 +41,8 @@ export function portablePathIssue(relativePath) {
 
 export function normalizeRoutePath(value) {
   if (typeof value !== 'string' || !value.trim()) return { ok: false, reason: 'must be a non-empty route path' };
-  const route = value.trim();
+  if (value !== value.trim()) return { ok: false, reason: 'must not have leading or trailing whitespace' };
+  const route = value;
   if (route.includes('://') || route.startsWith('//')) return { ok: false, reason: 'must not contain an origin' };
   if (route.includes('\\') || route.includes('?') || route.includes('#')) {
     return { ok: false, reason: 'must not contain a backslash, query, or fragment' };

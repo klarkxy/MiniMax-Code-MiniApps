@@ -1,14 +1,12 @@
-import path from 'node:path';
-
 import { README_HEADINGS } from '../contract.mjs';
-import { readText } from '../fs.mjs';
+import { readPackageText } from '../fs.mjs';
 import { compareVersions, requiredHostVersion } from '../version.mjs';
 
 const TESTED_ENVIRONMENT = '## Tested environment';
 const HOST_VERSION_MENTION = /MiniMax Code\D{0,16}?(\d+)\.(\d+)\.(\d+)/gu;
 
 export async function checkReadme(report, { packageDir, features = [], engines }) {
-  const text = await readText(path.join(packageDir, 'README.md'));
+  const text = await readPackageText(packageDir, 'README.md');
   if (text === undefined) return;
   const lines = text.split(/\r?\n/u);
   const headings = new Set(lines.map((line) => line.trim()));

@@ -61,7 +61,11 @@ committed file.
 | `hostCapabilities` | Rejected. Host capabilities come only from Host Bindings. |
 | Any other field | Rejected. MiniMax Code 3.1.2 and later ignore unknown fields, but earlier clients reject the whole package. |
 
-Use `[]` for `apps`, `mcpServers`, and `skills` when the package has none.
+Use `[]` for `apps`, `mcpServers`, and `skills` when the package has none. `name`, `version`, and
+every path field (`icon`, `darkIcon`, `apps`, `mcpServers`, `skills`, `hooks`, `hostBindings`,
+`agents`) must not have leading or trailing whitespace. Every path field must satisfy
+[Portable paths](#portable-paths) and, where a file is required, resolve to a regular file inside
+the package without traversing a symbolic link.
 
 ## `package.json`
 
@@ -254,15 +258,19 @@ request instead of declaring a permission the app does not use.
 
 ## Portable paths
 
-Every path inside the package, and every path written in a manifest, must be portable:
+Every path inside the package, and every path written in a manifest (`icon`, `darkIcon`, `apps`,
+`mcpServers`, `skills`, `hooks`, `hostBindings`, `agents`, `artifacts.*`, `runtime.entry`), must be
+portable:
 
 - ASCII only; each segment matches `[A-Za-z0-9._-]+` and does not end with `.`.
-- No `.` or `..` segments, no backslashes, no leading or trailing `/`, no control characters.
+- No `.` or `..` segments, no backslashes, no leading or trailing `/` or whitespace, no control
+  characters.
 - Each segment at most 128 bytes; the whole path at most 512 bytes and at most 16 segments.
 - A segment's part before its first `.` must not be a Windows reserved name (`con`, `prn`, `aux`,
   `nul`, `com1`–`com9`, `lpt1`–`lpt9`).
-- No symbolic links or hard links anywhere in the package, and the package directory itself is not
-  a symbolic link.
+- No symbolic links or hard links anywhere in the package; neither an author directory
+  (`plugins/<author>`), the package directory itself, nor any intermediate directory traversed by a
+  manifest path may be a symbolic link.
 
 ## Package limits
 

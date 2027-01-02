@@ -13,6 +13,8 @@ test('normalizePluginPath strips ./ and rejects non-canonical input', () => {
   assert.equal(normalizePluginPath('miniapp\\client').ok, false);
   assert.equal(normalizePluginPath('../x').ok, false);
   assert.equal(normalizePluginPath('').ok, false);
+  assert.equal(normalizePluginPath(' ./miniapp/client').ok, false);
+  assert.equal(normalizePluginPath('miniapp/client ').ok, false);
   assert.equal(normalizePluginPath(42).ok, false);
 });
 
@@ -34,6 +36,8 @@ test('normalizeRoutePath adds the leading slash and rejects transport syntax', (
   assert.equal(normalizeRoutePath('/a?b').ok, false);
   assert.equal(normalizeRoutePath('/a#b').ok, false);
   assert.equal(normalizeRoutePath('/a/../b').ok, false);
+  assert.equal(normalizeRoutePath(' /dashboard').ok, false);
+  assert.equal(normalizeRoutePath('/dashboard ').ok, false);
   assert.equal(normalizeRoutePath('  ').ok, false);
 });
 

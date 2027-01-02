@@ -1,5 +1,3 @@
-import path from 'node:path';
-
 import {
   AGENT_ACCESS_CAPABILITIES,
   AGENT_CONCURRENCY_MAX,
@@ -24,7 +22,7 @@ import {
   SURFACE_WINDOW_DIMENSION_MIN,
   TOOL_ACCESS_CAPABILITIES,
 } from '../contract.mjs';
-import { isRecord, pathExists } from '../fs.mjs';
+import { inspectPackagePath, isRecord } from '../fs.mjs';
 import { isCoveredBy, normalizePluginPath, normalizeRoutePath } from '../paths.mjs';
 
 const FILE = 'miniapp/miniapp.json';
@@ -98,7 +96,12 @@ async function checkArtifacts(report, packageDir, value) {
         report.error('MINIAPP_ARTIFACTS_INVALID', `artifacts.${key} entry "${item}" is excluded from runtime payloads`, FILE);
         continue;
       }
-      if (!(await pathExists(path.join(packageDir, ...result.value.split('/'))))) {
+      const inspected = await inspectPackagePath(packageDir, result.value);
+      if (inspected.reason === 'symlink') {
+        report.error('MINIAPP_ARTIFACTS_INVALID', `artifacts.${key} entry "${item}" must not be or traverse a symbolic link`, FILE);
+        continue;
+      }
+      if (!inspected.ok) {
         report.error('MINIAPP_ARTIFACT_MISSING', `artifacts.${key} entry "${item}" is not on disk (git does not keep empty directories; add at least one file)`, FILE);
         continue;
       }
@@ -132,7 +135,12 @@ async function checkRuntime(report, packageDir, value, nodeRoots) {
     report.error('MINIAPP_RUNTIME_INVALID', 'runtime.entry must end in .js, .mjs, or .cjs', FILE);
     return undefined;
   }
-  if (!(await pathExists(path.join(packageDir, ...entry.value.split('/')), 'file'))) {
+  const inspected = await inspectPackagePath(packageDir, entry.value);
+  if (inspected.reason === 'symlink') {
+    report.error('MINIAPP_RUNTIME_INVALID', `runtime.entry "${entry.value}" must not be or traverse a symbolic link`, FILE);
+    return undefined;
+  }
+  if (!inspected.ok || inspected.kind !== 'file') {
     report.error('MINIAPP_ENTRY_MISSING', `runtime.entry "${entry.value}" does not exist`, FILE);
     return undefined;
   }

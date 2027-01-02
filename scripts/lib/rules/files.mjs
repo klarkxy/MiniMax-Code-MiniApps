@@ -2,12 +2,17 @@ import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
 
 import { EXCLUDED_DIRECTORY, LIMITS } from '../contract.mjs';
+import { inspectPackageRoot } from '../fs.mjs';
 import { portablePathIssue } from '../paths.mjs';
 
 export async function checkFiles(report, { packageDir }) {
-  const rootInfo = await lstat(packageDir);
-  if (rootInfo.isSymbolicLink()) {
+  const root = await inspectPackageRoot(packageDir);
+  if (root.reason === 'symlink') {
     report.error('PACKAGE_ROOT_SYMLINK', 'the package directory must not be a symbolic link');
+    return;
+  }
+  if (!root.ok) {
+    report.error('PACKAGE_ROOT_INVALID', `the package directory ${root.detail}`);
     return;
   }
   const totals = { files: 0, bytes: 0 };

@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import { readJsonFile } from './fs.mjs';
+import { inspectPackageRoot, isRecord, readPackageJsonFile } from './fs.mjs';
 import { createReport } from './report.mjs';
 import { checkFiles } from './rules/files.mjs';
 import { checkImageFile, checkLayout, checkNameMatchesDirectory } from './rules/layout.mjs';
@@ -15,6 +15,16 @@ import { requiredHostVersion } from './version.mjs';
 export async function validatePackage(packageDir, { requireLowercaseAuthor = true } = {}) {
   const dir = path.resolve(packageDir);
   const report = createReport();
+
+  const root = await inspectPackageRoot(dir);
+  if (root.reason === 'symlink') {
+    report.error('PACKAGE_ROOT_SYMLINK', 'the package directory must not be a symbolic link');
+    return report.diagnostics;
+  }
+  if (!root.ok) {
+    report.error('PACKAGE_ROOT_INVALID', `the package directory ${root.detail}`);
+    return report.diagnostics;
+  }
 
   await checkLayout(report, { packageDir: dir, requireLowercaseAuthor });
 
@@ -50,14 +60,17 @@ export async function validatePackage(packageDir, { requireLowercaseAuthor = tru
 }
 
 export async function readPackageName(packageDir) {
-  const result = await readJsonFile(path.join(packageDir, '.minimax-plugin', 'plugin.json'));
-  return result.ok && result.value !== null && typeof result.value === 'object' && typeof result.value.name === 'string'
+  const dir = path.resolve(packageDir);
+  const root = await inspectPackageRoot(dir);
+  if (!root.ok) return undefined;
+  const result = await readPackageJsonFile(dir, '.minimax-plugin/plugin.json');
+  return result.ok && isRecord(result.value) && typeof result.value.name === 'string'
     ? result.value.name
     : undefined;
 }
 
 async function readJson(report, dir, relativePath, code) {
-  const result = await readJsonFile(path.join(dir, ...relativePath.split('/')));
+  const result = await readPackageJsonFile(dir, relativePath);
   if (result.ok) return { present: true, value: result.value };
   if (result.reason !== 'missing') report.error(code, `${relativePath} ${result.detail}`, relativePath);
   return { present: false };

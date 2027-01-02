@@ -4,18 +4,22 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { checkManifest } from '../scripts/lib/rules/manifest.mjs';
 import { createReport } from '../scripts/lib/report.mjs';
-import { codes, copyExample, makeTmpRoot, readJson } from './helpers.mjs';
+import { cleanupTmpRoot, codes, copyExample, makeTmpRoot, readJson, symlinkDir } from './helpers.mjs';
 
 async function run(mutate, prepare) {
   const root = await makeTmpRoot();
-  const { dir } = await copyExample(root);
-  const manifest = await readJson(path.join(dir, '.minimax-plugin', 'plugin.json'));
-  const result = mutate(manifest);
-  const next = result === undefined ? manifest : result;
-  if (prepare) await prepare(dir);
-  const report = createReport();
-  const identity = await checkManifest(report, { packageDir: dir, manifest: next });
-  return { report, identity };
+  try {
+    const { dir } = await copyExample(root);
+    const manifest = await readJson(path.join(dir, '.minimax-plugin', 'plugin.json'));
+    const result = mutate(manifest);
+    const next = result === undefined ? manifest : result;
+    if (prepare) await prepare(dir, root);
+    const report = createReport();
+    const identity = await checkManifest(report, { packageDir: dir, manifest: next });
+    return { report, identity };
+  } finally {
+    await cleanupTmpRoot(root);
+  }
 }
 
 test('manifest: baseline passes and returns identity', async () => {
@@ -108,4 +112,165 @@ test('manifest: hostCapabilities cannot be claimed by a manifest', async () => {
 test('manifest: non-object is a single error', async () => {
   const { report } = await run(() => null);
   assert.deepEqual(codes(report.diagnostics), ['MANIFEST_NOT_OBJECT']);
+});
+
+test('manifest: portable path rules reject traversal and Windows reserved names across all path fields', async () => {
+  const iconEscape = await run(
+    (m) => ({ ...m, icon: '../../secret.png', darkIcon: 'con.png' }),
+    async (_dir, root) => {
+      await writeFile(path.join(root, 'plugins', 'secret.png'), 'not an image');
+    },
+  );
+  assert.deepEqual(codes(iconEscape.report.diagnostics), ['MANIFEST_FIELD_INVALID', 'MANIFEST_FIELD_INVALID']);
+  assert.equal(iconEscape.identity.icon, undefined);
+  assert.equal(iconEscape.identity.darkIcon, undefined);
+  assert.match(iconEscape.report.diagnostics[0].message, /empty or dot segment/u);
+  assert.match(iconEscape.report.diagnostics[1].message, /reserved on Windows/u);
+
+  const refsEscape = await run(
+    (m) => ({
+      ...m,
+      apps: ['../../outside.app.json'],
+      mcpServers: ['../../outside.mcp.json'],
+      skills: ['skills/../SKILL.md'],
+      hooks: ['../../outside.json'],
+      hostBindings: ['bindings/../../outside.binding.json'],
+      agents: ['agents/../../outside.md'],
+    }),
+    async (dir, root) => {
+      await writeFile(path.join(root, 'plugins', 'outside.app.json'), '{}');
+      await writeFile(path.join(root, 'plugins', 'outside.mcp.json'), '{}');
+      await writeFile(path.join(root, 'plugins', 'outside.json'), '{}');
+      await writeFile(path.join(dir, 'SKILL.md'), '# root');
+    },
+  );
+  assert.deepEqual(codes(refsEscape.report.diagnostics, 'error'), [
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+  ]);
+
+  const reserved = await run((m) => ({
+    ...m,
+    apps: ['con.app.json'],
+    mcpServers: ['prn.mcp.json'],
+    skills: ['skills/con/SKILL.md'],
+    hooks: ['aux.json'],
+    hostBindings: ['bindings/nul.binding.json'],
+    agents: ['agents/con.md'],
+  }));
+  assert.deepEqual(codes(reserved.report.diagnostics, 'error'), [
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+  ]);
+  for (const diag of reserved.report.diagnostics.filter((d) => d.level === 'error')) {
+    assert.match(diag.message, /reserved on Windows/u);
+  }
+});
+
+test('manifest: leading/trailing whitespace is rejected on name, version, and path fields while display text stays allowed', async () => {
+  const displayOk = await run((m) => ({
+    ...m,
+    displayName: ' Hello MiniApp ',
+    description: ' Demo description ',
+    author: ' Tester ',
+  }));
+  assert.deepEqual(displayOk.report.diagnostics, []);
+
+  const padded = await run(
+    (m) => ({
+      ...m,
+      name: ' hello-miniapp ',
+      version: ' 1.0.0 ',
+      icon: ' icon.png',
+      darkIcon: 'icon.png ',
+      apps: [' x.app.json'],
+      mcpServers: ['tools.mcp.json '],
+      skills: [' skills/demo/SKILL.md'],
+      hooks: ['hooks/a.json '],
+      hostBindings: [' bindings/x.binding.json'],
+      agents: ['agents/helper.md '],
+    }),
+    async (dir) => {
+      await writeFile(path.join(dir, 'tools.mcp.json'), '{}\n');
+      await mkdir(path.join(dir, 'skills', 'demo'), { recursive: true });
+      await writeFile(path.join(dir, 'skills', 'demo', 'SKILL.md'), '# demo\n');
+      await mkdir(path.join(dir, 'hooks'), { recursive: true });
+      await writeFile(path.join(dir, 'hooks', 'a.json'), '{}\n');
+      await mkdir(path.join(dir, 'bindings'), { recursive: true });
+      await writeFile(path.join(dir, 'bindings', 'x.binding.json'), '{}\n');
+      await mkdir(path.join(dir, 'agents'), { recursive: true });
+      await writeFile(path.join(dir, 'agents', 'helper.md'), '# helper\n');
+    },
+  );
+  assert.deepEqual(codes(padded.report.diagnostics, 'error'), [
+    'MANIFEST_FIELD_INVALID',
+    'MANIFEST_FIELD_INVALID',
+    'MANIFEST_FIELD_INVALID',
+    'MANIFEST_FIELD_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+  ]);
+  assert.equal(padded.identity.name, undefined);
+  assert.equal(padded.identity.icon, undefined);
+  assert.equal(padded.identity.darkIcon, undefined);
+  for (const diag of padded.report.diagnostics.filter((d) => d.level === 'error')) {
+    assert.match(diag.message, /whitespace/u);
+  }
+});
+
+test('manifest: references traversing an in-package directory symlink are rejected and directories fail cleanly', async () => {
+  const linked = await run(
+    (m) => ({
+      ...m,
+      mcpServers: ['mcp/tools.mcp.json'],
+      skills: ['skills/demo/SKILL.md'],
+      hooks: ['hooks/a.json'],
+      hostBindings: ['bindings/x.binding.json'],
+      agents: ['agents/helper.md'],
+    }),
+    async (dir, root) => {
+      const outside = path.join(root, 'outside-refs');
+      await mkdir(path.join(outside, 'demo'), { recursive: true });
+      await writeFile(path.join(outside, 'tools.mcp.json'), '{not-json');
+      await writeFile(path.join(outside, 'demo', 'SKILL.md'), '# outside');
+      await writeFile(path.join(outside, 'a.json'), '{not-json');
+      await writeFile(path.join(outside, 'x.binding.json'), '{not-json');
+      await writeFile(path.join(outside, 'helper.md'), '# outside');
+      await symlinkDir(outside, path.join(dir, 'mcp'));
+      await symlinkDir(outside, path.join(dir, 'skills'));
+      await symlinkDir(outside, path.join(dir, 'hooks'));
+      await symlinkDir(outside, path.join(dir, 'bindings'));
+      await symlinkDir(outside, path.join(dir, 'agents'));
+    },
+  );
+  assert.deepEqual(codes(linked.report.diagnostics), [
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+    'MANIFEST_REFERENCE_INVALID',
+  ]);
+  for (const diag of linked.report.diagnostics) {
+    assert.match(diag.message, /symbolic link/u);
+  }
+
+  const dirTarget = await run(
+    (m) => ({ ...m, hooks: ['hooks/a.json'] }),
+    async (dir) => {
+      await mkdir(path.join(dir, 'hooks', 'a.json'), { recursive: true });
+    },
+  );
+  assert.deepEqual(codes(dirTarget.report.diagnostics), ['MANIFEST_REFERENCE_MISSING']);
 });

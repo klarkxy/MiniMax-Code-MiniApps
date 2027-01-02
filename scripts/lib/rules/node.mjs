@@ -4,7 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 import { RESERVED_ROUTE_LITERAL, START_EXPORT, STDOUT_CALL, UNGUARDED_SERVER } from '../contract.mjs';
-import { collectPayloadFiles, pathExists } from '../fs.mjs';
+import { collectPayloadFiles, inspectPackagePath } from '../fs.mjs';
 
 const execFileAsync = promisify(execFile);
 const SCRIPT_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
@@ -14,8 +14,9 @@ export async function checkNode(report, { packageDir, entry, nodeRoots }) {
   if (entry) scripts.add(entry);
 
   for (const relativePath of [...scripts].sort()) {
-    const absolute = path.join(packageDir, ...relativePath.split('/'));
-    if (!(await pathExists(absolute, 'file'))) continue;
+    const inspected = await inspectPackagePath(packageDir, relativePath);
+    if (!inspected.ok || inspected.kind !== 'file') continue;
+    const absolute = inspected.path;
     const isEntry = relativePath === entry;
     if (path.extname(relativePath) !== '.js') {
       try {

@@ -1,5 +1,3 @@
-import path from 'node:path';
-
 import {
   AGENT_PATH,
   APP_PATH,
@@ -16,7 +14,8 @@ import {
   SKILL_PATH,
   VERSION_MAX_LENGTH,
 } from '../contract.mjs';
-import { isRecord, pathExists } from '../fs.mjs';
+import { inspectPackagePath, isRecord } from '../fs.mjs';
+import { portablePathIssue } from '../paths.mjs';
 
 const FILE = '.minimax-plugin/plugin.json';
 
@@ -33,11 +32,11 @@ export async function checkManifest(report, { packageDir, manifest }) {
   }
   if (manifest.schemaVersion !== 1) report.error('MANIFEST_SCHEMA_VERSION', 'schemaVersion must be 1', FILE);
 
-  const name = requiredString(report, manifest, 'name');
+  const name = requiredExactString(report, manifest, 'name');
   if (name !== undefined && (name.length > PLUGIN_NAME_MAX_LENGTH || !PLUGIN_NAME.test(name))) {
     report.error('MANIFEST_FIELD_INVALID', `name "${name}" must match ${PLUGIN_NAME.source} and be at most ${PLUGIN_NAME_MAX_LENGTH} characters`, FILE);
   }
-  const version = requiredString(report, manifest, 'version');
+  const version = requiredExactString(report, manifest, 'version');
   if (version !== undefined && (version.length > VERSION_MAX_LENGTH || !SEMVER.test(version))) {
     report.error('MANIFEST_FIELD_INVALID', `version "${version}" must be SemVer`, FILE);
   }
@@ -95,6 +94,23 @@ function requiredString(report, manifest, key) {
   return optionalString(report, manifest, key);
 }
 
+function requiredExactString(report, manifest, key) {
+  const value = manifest[key];
+  if (value === undefined) {
+    report.error('MANIFEST_FIELD_INVALID', `${key} is required`, FILE);
+    return undefined;
+  }
+  if (typeof value !== 'string' || !value.trim()) {
+    report.error('MANIFEST_FIELD_INVALID', `${key} must be a non-empty string`, FILE);
+    return undefined;
+  }
+  if (value !== value.trim()) {
+    report.error('MANIFEST_FIELD_INVALID', `${key} must not have leading or trailing whitespace`, FILE);
+    return undefined;
+  }
+  return value;
+}
+
 function imagePath(report, value, label, required) {
   if (value === undefined) {
     if (required) report.error('MANIFEST_FIELD_INVALID', `${label} is required`, FILE);
@@ -104,12 +120,20 @@ function imagePath(report, value, label, required) {
     report.error('MANIFEST_FIELD_INVALID', `${label} must be a non-empty string`, FILE);
     return undefined;
   }
-  const trimmed = value.trim();
-  if (trimmed.length > REFERENCE_MAX_LENGTH || !ICON_PATH.test(trimmed)) {
+  if (value !== value.trim()) {
+    report.error('MANIFEST_FIELD_INVALID', `${label} must not have leading or trailing whitespace`, FILE);
+    return undefined;
+  }
+  const issue = portablePathIssue(value);
+  if (issue) {
+    report.error('MANIFEST_FIELD_INVALID', `${label} "${value}": ${issue}`, FILE);
+    return undefined;
+  }
+  if (value.length > REFERENCE_MAX_LENGTH || !ICON_PATH.test(value)) {
     report.error('MANIFEST_FIELD_INVALID', `${label} must be a plugin-relative .png, .jpg, .jpeg, or .webp path`, FILE);
     return undefined;
   }
-  return trimmed;
+  return value;
 }
 
 function stringArray(report, value, label) {
@@ -132,12 +156,26 @@ async function references(report, packageDir, value, label, pattern, { required,
     return items;
   }
   for (const item of items) {
+    if (item !== item.trim()) {
+      report.error('MANIFEST_REFERENCE_INVALID', `${label} entry "${item}" must not have leading or trailing whitespace`, FILE);
+      continue;
+    }
+    const issue = portablePathIssue(item);
+    if (issue) {
+      report.error('MANIFEST_REFERENCE_INVALID', `${label} entry "${item}": ${issue}`, FILE);
+      continue;
+    }
     if (item.length > REFERENCE_MAX_LENGTH || !pattern.test(item)) {
       report.error('MANIFEST_REFERENCE_INVALID', `${label} entry "${item}" must match ${pattern.source}`, FILE);
       continue;
     }
-    if (mustExist && !(await pathExists(path.join(packageDir, ...item.split('/')), 'file'))) {
-      report.error('MANIFEST_REFERENCE_MISSING', `${label} entry "${item}" does not exist`, item);
+    if (mustExist) {
+      const inspected = await inspectPackagePath(packageDir, item);
+      if (inspected.reason === 'symlink') {
+        report.error('MANIFEST_REFERENCE_INVALID', `${label} entry "${item}" must not be or traverse a symbolic link`, item);
+      } else if (!inspected.ok || inspected.kind !== 'file') {
+        report.error('MANIFEST_REFERENCE_MISSING', `${label} entry "${item}" does not exist`, item);
+      }
     }
   }
   return items;

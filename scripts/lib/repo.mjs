@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 
-import { readText } from './fs.mjs';
+import { inspectPackageRoot, readText } from './fs.mjs';
 import { readPackageName } from './package.mjs';
 import { createReport } from './report.mjs';
 
@@ -9,21 +9,43 @@ const ROOT_READMES = ['README.md', 'README.zh-CN.md'];
 
 export async function discoverPackages(rootDir) {
   const packages = [];
-  for (const author of await listDirs(path.join(rootDir, 'plugins'))) {
-    for (const id of await listDirs(path.join(rootDir, 'plugins', author))) {
-      packages.push({ dir: path.join(rootDir, 'plugins', author, id), kind: 'plugin', label: `plugins/${author}/${id}` });
+  for (const author of await listDirEntries(path.join(rootDir, 'plugins'))) {
+    if (author.isSymbolicLink()) continue;
+    for (const entry of await listDirEntries(path.join(rootDir, 'plugins', author.name))) {
+      packages.push({
+        dir: path.join(rootDir, 'plugins', author.name, entry.name),
+        kind: 'plugin',
+        label: `plugins/${author.name}/${entry.name}`,
+      });
     }
   }
-  for (const id of await listDirs(path.join(rootDir, 'examples'))) {
-    packages.push({ dir: path.join(rootDir, 'examples', id), kind: 'example', label: `examples/${id}` });
+  for (const entry of await listDirEntries(path.join(rootDir, 'examples'))) {
+    packages.push({
+      dir: path.join(rootDir, 'examples', entry.name),
+      kind: 'example',
+      label: `examples/${entry.name}`,
+    });
   }
   return packages;
 }
 
 export async function validateRepository(rootDir, packages) {
   const report = createReport();
+  for (const author of await listDirEntries(path.join(rootDir, 'plugins'))) {
+    if (author.isSymbolicLink()) {
+      report.error(
+        'REPO_AUTHOR_SYMLINK',
+        `author directory "plugins/${author.name}" must not be a symbolic link`,
+        `plugins/${author.name}`,
+      );
+    }
+  }
+
   const owners = new Map();
+  const validPackages = [];
   for (const pkg of packages) {
+    if (!(await isSafePackageRoot(pkg))) continue;
+    validPackages.push(pkg);
     const name = await readPackageName(pkg.dir);
     if (name === undefined) continue;
     const owner = owners.get(name);
@@ -34,7 +56,7 @@ export async function validateRepository(rootDir, packages) {
     }
   }
   const texts = await Promise.all(ROOT_READMES.map((file) => readText(path.join(rootDir, file))));
-  for (const pkg of packages) {
+  for (const pkg of validPackages) {
     if (pkg.kind !== 'plugin') continue;
     ROOT_READMES.forEach((file, index) => {
       const text = texts[index];
@@ -46,10 +68,21 @@ export async function validateRepository(rootDir, packages) {
   return report.diagnostics;
 }
 
-async function listDirs(dir) {
+async function isSafePackageRoot(pkg) {
+  if (pkg.kind === 'plugin') {
+    const authorRoot = await inspectPackageRoot(path.dirname(pkg.dir));
+    if (!authorRoot.ok) return false;
+  }
+  const root = await inspectPackageRoot(pkg.dir);
+  return root.ok;
+}
+
+async function listDirEntries(dir) {
   try {
     const entries = await readdir(dir, { withFileTypes: true });
-    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+    return entries
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   } catch (error) {
     if (error && error.code === 'ENOENT') return [];
     throw error;

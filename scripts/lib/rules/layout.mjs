@@ -2,7 +2,8 @@ import { open } from 'node:fs/promises';
 import path from 'node:path';
 
 import { REQUIRED_FILES } from '../contract.mjs';
-import { pathExists } from '../fs.mjs';
+import { inspectPackagePath, packagePathExists } from '../fs.mjs';
+import { portablePathIssue } from '../paths.mjs';
 
 export async function checkLayout(report, { packageDir, requireLowercaseAuthor }) {
   if (requireLowercaseAuthor) {
@@ -12,7 +13,7 @@ export async function checkLayout(report, { packageDir, requireLowercaseAuthor }
     }
   }
   for (const relativePath of REQUIRED_FILES) {
-    if (!(await pathExists(path.join(packageDir, ...relativePath.split('/')), 'file'))) {
+    if (!(await packagePathExists(packageDir, relativePath, 'file'))) {
       report.error('LAYOUT_FILE_MISSING', 'required file is missing', relativePath);
     }
   }
@@ -36,12 +37,25 @@ const SIGNATURES = [
 ];
 
 export async function checkImageFile(report, { packageDir, relativePath, label }) {
-  const absolute = path.join(packageDir, ...relativePath.split('/'));
-  if (!(await pathExists(absolute, 'file'))) {
+  if (typeof relativePath !== 'string' || relativePath !== relativePath.trim()) {
+    report.error('LAYOUT_IMAGE_INVALID', `${label} path must not have leading or trailing whitespace`, relativePath);
+    return;
+  }
+  const issue = portablePathIssue(relativePath);
+  if (issue) {
+    report.error('LAYOUT_IMAGE_INVALID', `${label} path: ${issue}`, relativePath);
+    return;
+  }
+  const inspected = await inspectPackagePath(packageDir, relativePath);
+  if (inspected.reason === 'symlink') {
+    report.error('LAYOUT_IMAGE_INVALID', `${label} must not be or traverse a symbolic link`, relativePath);
+    return;
+  }
+  if (!inspected.ok || inspected.kind !== 'file') {
     report.error('LAYOUT_IMAGE_INVALID', `${label} file does not exist`, relativePath);
     return;
   }
-  const handle = await open(absolute, 'r');
+  const handle = await open(inspected.path, 'r');
   try {
     const { buffer, bytesRead } = await handle.read(Buffer.alloc(12), 0, 12, 0);
     const head = buffer.subarray(0, bytesRead);
