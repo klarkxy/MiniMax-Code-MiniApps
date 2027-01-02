@@ -642,6 +642,43 @@ const exportJobs = createExportJobs({
   allowHeadless: false,
 });
 
+function pipeFileStream(res, stream) {
+  const stop = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  res.once("close", stop);
+  stream.once("error", () => {
+    res.off("close", stop);
+    if (!res.headersSent) {
+      res.writeHead(404);
+      res.end("Not found");
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
+  stream.once("close", () => res.off("close", stop));
+  stream.pipe(res);
+}
+
+function parseByteRange(rangeHeader, size) {
+  if (size <= 0) return { unsatisfiable: true };
+  const raw = String(rangeHeader || "").trim();
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(raw);
+  if (!m || (m[1] === "" && m[2] === "")) return { unsatisfiable: true };
+  if (m[1] === "") {
+    const suffix = Number(m[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { unsatisfiable: true };
+    if (suffix >= size) return { start: 0, end: size - 1 };
+    return { start: size - suffix, end: size - 1 };
+  }
+  const start = Number(m[1]);
+  const end = m[2] === "" ? size - 1 : Number(m[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || start > end) {
+    return { unsatisfiable: true };
+  }
+  return { start, end: Math.min(end, size - 1) };
+}
+
 /* Static file with HTTP Range support (required for <video> seeking).
    `managed` marks the user's own files (media, library, proxies, exports): a
    document type among them is served sandboxed, so a file that was already
@@ -658,23 +695,31 @@ function serveFile(req, res, filePath, opts) {
     if (opts && opts.managed && isDocumentName(filePath))
       extra["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
     const range = req.headers.range;
-    if (range) {
-      const m = /bytes=(\d*)-(\d*)/.exec(range);
-      let start = m && m[1] ? parseInt(m[1]) : 0;
-      let end = m && m[2] ? parseInt(m[2]) : st.size - 1;
-      start = Math.min(start, st.size - 1); end = Math.min(end, st.size - 1);
+    if (range !== undefined) {
+      const parsed = parseByteRange(range, st.size);
+      if (parsed.unsatisfiable) {
+        res.writeHead(416, {
+          "Content-Range": `bytes */${st.size}`,
+          "Accept-Ranges": "bytes",
+          ...extra,
+        });
+        res.end();
+        return;
+      }
+      const { start, end } = parsed;
       res.writeHead(206, {
         "Content-Type": type, "Accept-Ranges": "bytes",
         "Content-Range": `bytes ${start}-${end}/${st.size}`,
         "Content-Length": end - start + 1, ...extra,
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      pipeFileStream(res, fs.createReadStream(filePath, { start, end }));
     } else {
       res.writeHead(200, {
         "Content-Type": type, "Content-Length": st.size,
         "Accept-Ranges": "bytes", "Cache-Control": "no-cache", ...extra,
       });
-      fs.createReadStream(filePath).pipe(res);
+      if (st.size === 0) { res.end(); return; }
+      pipeFileStream(res, fs.createReadStream(filePath));
     }
   });
 }
@@ -790,7 +835,7 @@ async function handleRequest(req, res) {
       const file = projects.thumbPath(id);
       if (!file) { res.writeHead(404); res.end(); return; }
       res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "no-store" });
-      fs.createReadStream(file).pipe(res);
+      pipeFileStream(res, fs.createReadStream(file));
       return;
     }
     try { sendJSON(res, 200, projects.setThumb(id, await readBody(req))); }
@@ -1459,7 +1504,7 @@ async function handleRequest(req, res) {
         "X-FableCut-Frame-Times": (meta.times || []).join(","),
         "X-FableCut-Frame-Source": encodeURI(meta.source || src),
       });
-      fs.createReadStream(cache).pipe(res);
+      pipeFileStream(res, fs.createReadStream(cache));
     } catch (e) {
       const msg = e && e.message ? e.message : String(e);
       /* A bad argument, a missing file, or a timestamp past the end is the
@@ -1555,10 +1600,9 @@ startExportSweep();
    closes the timers, the directory watchers, the export sessions and the
    live-reload clients. The HTTP server itself belongs to the host, so it is
    not closed here. */
-let shuttingDown = false;
+let shutdownPromise = null;
 function shutdown() {
-  if (shuttingDown) return;
-  shuttingDown = true;
+  if (shutdownPromise) return shutdownPromise;
   stopExportSweep();
   for (const id of [...exportSessions.keys()]) cleanupExport(id);
   exportJobs.shutdown();
@@ -1568,6 +1612,8 @@ function shutdown() {
   for (const w of watchers) { try { w.close(); } catch { } }
   for (const res of sseClients) { try { res.end(); } catch { } }
   sseClients.clear();
+  shutdownPromise = Promise.resolve(proxies.shutdown()).then(() => undefined);
+  return shutdownPromise;
 }
 
 module.exports = {

@@ -185,8 +185,9 @@ export async function start(context) {
     });
   }).catch(async (error) => {
     // A port collision must not leave upstream resources behind.
-    upstream.shutdown();
-    await processes.shutdown();
+    const stoppedUpstream = Promise.resolve(upstream.shutdown());
+    const stoppedProcesses = processes.shutdown();
+    await Promise.all([stoppedUpstream, stoppedProcesses]);
     mcp.setTransport(null);
     throw error;
   });
@@ -198,24 +199,27 @@ export async function start(context) {
     client: existsSync(path.join(CLIENT_DIR, 'index.html')) ? 'ok' : 'missing',
   });
 
-  let disposed = false;
+  /** @type {Promise<void> | null} */
+  let disposePromise = null;
   /** @type {() => void} */
   const onAbort = () => {
     void dispose();
   };
 
-  const dispose = async () => {
-    if (disposed) return;
-    disposed = true;
-    context.signal.removeEventListener('abort', onAbort);
-    // Closes the timers, the directory watchers, the export sessions and the
-    // live-reload clients the upstream server started.
-    upstream.shutdown();
-    const stoppedProcesses = processes.shutdown();
-    const closed = new Promise((done) => server.close(() => done(undefined)));
-    server.closeAllConnections?.();
-    await Promise.all([closed, stoppedProcesses]);
-    mcp.setTransport(null);
+  const dispose = () => {
+    if (disposePromise) return disposePromise;
+    disposePromise = (async () => {
+      context.signal.removeEventListener('abort', onAbort);
+      // Closes the timers, the directory watchers, the export sessions, the
+      // proxy queue and the live-reload clients the upstream server started.
+      const stoppedUpstream = Promise.resolve(upstream.shutdown());
+      const stoppedProcesses = processes.shutdown();
+      const closed = new Promise((done) => server.close(() => done(undefined)));
+      server.closeAllConnections?.();
+      await Promise.all([closed, stoppedProcesses, stoppedUpstream]);
+      mcp.setTransport(null);
+    })();
+    return disposePromise;
   };
 
   context.signal.addEventListener('abort', onAbort, { once: true });

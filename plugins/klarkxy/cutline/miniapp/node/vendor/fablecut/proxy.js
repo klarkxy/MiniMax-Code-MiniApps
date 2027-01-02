@@ -45,11 +45,26 @@ function findProxies(dir, file) {
     .filter(Boolean).sort((a, b) => b.height - a.height);
 }
 
+function pathKey(p) {
+  const s = String(p || "");
+  const plain = s.startsWith("\\\\?\\") ? s.slice(4) : s;
+  return process.platform === "win32" ? plain.toLowerCase() : plain;
+}
+function isStrictlyWithin(child, parent) {
+  const c = pathKey(child), p = pathKey(parent);
+  if (!c || !p || c === p) return false;
+  return c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+
 function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg = "ffmpeg" }) {
   fs.mkdirSync(dir, { recursive: true });
   const jobs = new Map();   // src → job {src, file, out, height, state, progress, error, proc}
   const queue = [];
   let running = null;
+  let runningPromise = null;
+  let runningDone = null;
+  let stopped = false;
+  let stopping = null;
   let fpsModeFlag = ["-fps_mode", "passthrough"];   // ffmpeg ≥ 5.1; older builds get -vsync 0
   const existing = (file) => findProxies(dir, file);
   async function readyStatus(e) {
@@ -75,6 +90,7 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
   }
 
   async function start(src, height = DEFAULT_HEIGHT) {
+    if (stopped) throw new Error("proxy service is shutting down");
     const file = resolveSrc(src);
     if (!file) return null;
     height = HEIGHTS.includes(+height) ? +height : DEFAULT_HEIGHT;
@@ -86,8 +102,8 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
     const j = { src, file, height, out: path.join(dir, `${baseName(file)}-${height}p.mp4`), state: "queued", progress: 0 };
     jobs.set(src, j);
     queue.push(j);
-    tell(j);
-    pump();
+    void tell(j);
+    void pump();
     return jobStatus(j);
   }
 
@@ -103,32 +119,67 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
       "-progress", "pipe:1", "-nostats", "-f", "mp4", part];
   }
   async function pump() {
-    if (running || !queue.length) return;
+    if (stopped || running || !queue.length) return;
     const j = queue.shift();
-    if (j.state !== "queued") return pump();
+    if (!j || j.state !== "queued") {
+      if (!stopped) void pump();
+      return;
+    }
     running = j;
+    runningPromise = new Promise((resolve) => { runningDone = resolve; });
     j.state = "running";
-    const info = probe ? await probe(j.file) : null;
-    // cancelled (deleted, or asked again at another size) while the probe ran
-    if (j.state !== "running") { finish(); return; }
+    let info = null;
+    if (probe) {
+      try { info = await probe(j.file); }
+      catch { info = null; }
+    }
+    // cancelled or shut down while the probe ran
+    if (stopped || j.state !== "running") {
+      j.state = "cancelled";
+      jobs.delete(j.src);
+      finish();
+      return;
+    }
     const dur = (info && info.duration) || 0;
     const part = j.out + ".part";
     let err = "", last = 0;
     const run = (fpsMode, retried) => {
-      const proc = j.proc = spawn(ffmpeg, args(j, part, fpsMode), { windowsHide: true });
-      proc.stdout.on("data", (d) => {
-        const m = /out_time_(?:us|ms)=(\d+)/.exec(String(d).split("\n").reverse().join("\n"));
-        if (m && dur > 0) {
-          j.progress = Math.min(0.99, +m[1] / 1e6 / dur);
-          const now = Date.now();
-          if (now - last > 500) { last = now; tell(j); }
-        }
-      });
-      proc.stderr.on("data", (d) => { err = (err + d).slice(-2000); });
-      proc.on("error", (e) => { err = String(e.message || e); });
-      proc.on("close", (code) => {
+      if (stopped || j.state !== "running") {
+        try { fs.unlinkSync(part); } catch { }
+        j.state = "cancelled";
+        jobs.delete(j.src);
+        finish();
+        return;
+      }
+      let proc;
+      try {
+        proc = j.proc = spawn(ffmpeg, args(j, part, fpsMode), { windowsHide: true });
+      } catch (e) {
         j.proc = null;
-        if (j.state === "cancelled") { try { fs.unlinkSync(part); } catch { } finish(); return; }
+        try { fs.unlinkSync(part); } catch { }
+        if (stopped || j.state === "cancelled") {
+          j.state = "cancelled";
+          jobs.delete(j.src);
+        } else {
+          j.state = "failed";
+          j.error = String(e.message || e).slice(0, 300);
+          void tell(j);
+        }
+        finish();
+        return;
+      }
+      let settled = false;
+      const onDone = (code) => {
+        if (settled) return;
+        settled = true;
+        j.proc = null;
+        if (stopped || j.state === "cancelled") {
+          try { fs.unlinkSync(part); } catch { }
+          j.state = "cancelled";
+          jobs.delete(j.src);
+          finish();
+          return;
+        }
         if (code !== 0 && !retried && /fps_mode|Unrecognized option/i.test(err)) {
           fpsModeFlag = ["-vsync", "0"]; err = "";
           return run(fpsModeFlag, true);
@@ -141,15 +192,59 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
           j.state = "failed";
           j.error = (err.trim().split("\n").pop() || `ffmpeg exited with ${code}`).slice(0, 300);
         }
-        tell(j);
+        void tell(j);
         if (j.state === "done") jobs.delete(j.src);
         finish();
+      };
+      proc.stdout.on("data", (d) => {
+        const m = /out_time_(?:us|ms)=(\d+)/.exec(String(d).split("\n").reverse().join("\n"));
+        if (m && dur > 0) {
+          j.progress = Math.min(0.99, +m[1] / 1e6 / dur);
+          const now = Date.now();
+          if (now - last > 500 && !stopped) { last = now; void tell(j); }
+        }
       });
+      proc.stderr.on("data", (d) => { err = (err + d).slice(-2000); });
+      proc.on("error", (e) => {
+        err = String(e.message || e);
+        if (!proc.pid) onDone(-1);
+      });
+      proc.on("close", (code) => onDone(code));
     };
-    tell(j);
+    void tell(j);
     run(fpsModeFlag, false);
   }
-  function finish() { running = null; pump(); }
+  function finish() {
+    const done = runningDone;
+    running = null;
+    runningDone = null;
+    runningPromise = null;
+    if (done) done();
+    if (!stopped) void pump();
+  }
+
+  function shutdown() {
+    if (stopping) return stopping;
+    stopped = true;
+    while (queue.length) {
+      const q = queue.shift();
+      if (q) {
+        q.state = "cancelled";
+        jobs.delete(q.src);
+      }
+    }
+    const cur = running;
+    const waitRunning = runningPromise || Promise.resolve();
+    if (cur) {
+      cur.state = "cancelled";
+      jobs.delete(cur.src);
+      if (cur.proc) {
+        try { cur.proc.kill(); } catch { }
+      }
+    }
+    stopping = waitRunning.then(() => undefined);
+    return stopping;
+  }
 
   function cancel(src) {
     const j = jobs.get(src);
@@ -167,18 +262,7 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
     broadcast("proxy", JSON.stringify({ src, status: { state: "none" } }));
     return n;
   }
-function pathKey(p) {
-  const s = String(p || "");
-  const plain = s.startsWith("\\\\?\\") ? s.slice(4) : s;
-  return process.platform === "win32" ? plain.toLowerCase() : plain;
-}
-function isStrictlyWithin(child, parent) {
-  const c = pathKey(child), p = pathKey(parent);
-  if (!c || !p || c === p) return false;
-  return c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
-}
-
-/** A proxy file to serve, by its name — only straight regular files inside dir. */
+  /** A proxy file to serve, by its name — only straight regular files inside dir. */
   function file(name) {
     if (typeof name !== "string" || !name || /[\\/]/.test(name) || name.startsWith(".") || !/\.mp4$/i.test(name)) return null;
     const full = path.join(dir, name);
@@ -192,7 +276,7 @@ function isStrictlyWithin(child, parent) {
     }
   }
 
-  return { status, start, remove, cancel, file, HEIGHTS, DEFAULT_HEIGHT };
+  return { status, start, remove, cancel, file, shutdown, HEIGHTS, DEFAULT_HEIGHT };
 }
 
 module.exports = { createProxies, findProxies, HEIGHTS, DEFAULT_HEIGHT };

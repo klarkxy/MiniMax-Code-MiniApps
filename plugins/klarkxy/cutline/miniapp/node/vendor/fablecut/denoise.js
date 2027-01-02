@@ -7,9 +7,16 @@
    stems keep their timing (and their channel layout). Used by server.js
    (POST /api/denoise) and the MCP server (fablecut_denoise). */
 "use strict";
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("./processes.js");
+
+const inFlight = new Map();
+function outputKey(outPath) {
+  const abs = path.resolve(outPath);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
 
 /* nr: how far the noise is pulled down, dB. The floor is measured per file —
    afftdn's own noise tracking (tn) left loud hiss untouched in testing. */
@@ -41,9 +48,20 @@ function probe(file) {
 function measureNoiseFloor(file) {
   return new Promise((resolve, reject) => {
     const SR = 16000, WIN = SR / 20;
-    const proc = spawn("ffmpeg", ["-v", "error", "-i", file, "-vn", "-map", "0:a:0", "-ac", "1", "-ar", String(SR), "-f", "f32le", "-"]);
+    let proc;
+    try {
+      proc = spawn("ffmpeg", ["-v", "error", "-i", file, "-vn", "-map", "0:a:0", "-ac", "1", "-ar", String(SR), "-f", "f32le", "-"]);
+    } catch (e) {
+      return reject(e);
+    }
     const levels = [];
     let sum = 0, n = 0, rest = Buffer.alloc(0);
+    let settled = false;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      fn(arg);
+    };
     proc.stdout.on("data", (chunk) => {
       const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
       const count = Math.floor(buf.length / 4);
@@ -55,11 +73,11 @@ function measureNoiseFloor(file) {
       rest = buf.subarray(count * 4);
     });
     proc.stderr.resume();
-    proc.on("error", () => reject(new Error("ffmpeg not found on PATH — needed for noise reduction")));
+    proc.on("error", () => finish(reject, new Error("ffmpeg not found on PATH — needed for noise reduction")));
     proc.on("close", () => {
-      if (!levels.length) return resolve(-80);
+      if (!levels.length) return finish(resolve, -80);
       levels.sort((a, b) => a - b);
-      resolve(10 * Math.log10(levels[Math.floor(levels.length * 0.1)]));
+      finish(resolve, 10 * Math.log10(levels[Math.floor(levels.length * 0.1)]));
     });
   });
 }
@@ -67,33 +85,76 @@ function measureNoiseFloor(file) {
    reads louder than plain RMS); the result is clamped to its −80…−20 range. */
 const FLOOR_OFFSET_DB = 4;
 /** Denoise `file` into `outDir`. Resolves {file, name, duration, channels, cached}.
- *  An existing output with the same name is reused. */
+ *  An existing output with the same name is reused; concurrent calls for the
+ *  same normalized output share one in-flight run. */
 function denoiseFile(file, outDir, amount) {
   const a = AMOUNTS[amount];
   if (!a) return Promise.reject(new Error(`amount must be one of ${AMOUNT_IDS.join(", ")}`));
   const name = denoiseName(file, amount);
   const out = path.join(outDir, name);
-  if (fs.existsSync(out) && fs.statSync(out).size > 0)
-    return Promise.resolve({ file: out, name, cached: true, ...probe(out) });
-  const src = probe(file);
-  if (!src.channels) return Promise.reject(new Error(`${path.basename(file)} has no audio to clean up`));
-  const part = out + ".part.flac";
-  return measureNoiseFloor(file).then((floor) => new Promise((resolve, reject) => {
-    const nf = Math.round(Math.min(-20, Math.max(-80, floor + FLOOR_OFFSET_DB)) * 10) / 10;
-    const proc = spawn("ffmpeg", ["-v", "error", "-y", "-i", file, "-vn", "-map", "0:a:0",
-      "-af", `afftdn=nr=${a.nr}:nf=${nf}`, "-c:a", "flac", part]);
-    let err = "";
-    proc.stderr.on("data", (d) => { err = (err + d).slice(-2000); });
-    proc.on("error", () => reject(new Error("ffmpeg not found on PATH — needed for noise reduction")));
-    proc.on("close", (code) => {
-      if (code !== 0) {
-        try { fs.rmSync(part, { force: true }); } catch {}
-        return reject(new Error("ffmpeg denoise failed: " + (err.trim().split("\n").pop() || code)));
+  const key = outputKey(out);
+  const existingRun = inFlight.get(key);
+  if (existingRun) return existingRun;
+
+  const task = (async () => {
+    try {
+      if (fs.existsSync(out) && fs.statSync(out).size > 0) {
+        return { file: out, name, cached: true, ...probe(out) };
       }
-      fs.renameSync(part, out);
-      resolve({ file: out, name, cached: false, noiseFloor: nf, ...probe(out) });
+    } catch (e) {
+      throw e;
+    }
+    const src = probe(file);
+    if (!src.channels) throw new Error(`${path.basename(file)} has no audio to clean up`);
+    const floor = await measureNoiseFloor(file);
+    const nf = Math.round(Math.min(-20, Math.max(-80, floor + FLOOR_OFFSET_DB)) * 10) / 10;
+    const part = `${out}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.part.flac`;
+    return await new Promise((resolve, reject) => {
+      let proc;
+      try {
+        proc = spawn("ffmpeg", ["-v", "error", "-y", "-i", file, "-vn", "-map", "0:a:0",
+          "-af", `afftdn=nr=${a.nr}:nf=${nf}`, "-c:a", "flac", part]);
+      } catch (e) {
+        try { fs.rmSync(part, { force: true }); } catch {}
+        return reject(e);
+      }
+      let err = "";
+      let settled = false;
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        fn(arg);
+      };
+      proc.stderr.on("data", (d) => { err = (err + d).slice(-2000); });
+      proc.on("error", () => {
+        try { fs.rmSync(part, { force: true }); } catch {}
+        finish(reject, new Error("ffmpeg not found on PATH — needed for noise reduction"));
+      });
+      proc.on("close", (code) => {
+        if (code !== 0) {
+          try { fs.rmSync(part, { force: true }); } catch {}
+          return finish(reject, new Error("ffmpeg denoise failed: " + (err.trim().split("\n").pop() || code)));
+        }
+        try {
+          fs.renameSync(part, out);
+        } catch (e) {
+          try { fs.rmSync(part, { force: true }); } catch {}
+          return finish(reject, e);
+        }
+        try {
+          const meta = probe(out);
+          finish(resolve, { file: out, name, cached: false, noiseFloor: nf, ...meta });
+        } catch (e) {
+          finish(reject, e);
+        }
+      });
     });
-  }));
+  })().finally(() => {
+    if (inFlight.get(key) === task) inFlight.delete(key);
+  });
+
+  inFlight.set(key, task);
+  return task;
 }
 
 /** The media a clip's sound comes from originally (a denoised copy points back). */
