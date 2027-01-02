@@ -253,17 +253,21 @@ export function createEditorServer(context) {
     }
     if (pathname === '/api/doc/undo-patch') {
       const patchId = body.patchId ? String(body.patchId) : '';
+      const hasWorkspace = typeof body.workspaceDir === 'string' && body.workspaceDir.trim().length > 0;
       let entry = null;
-      if (typeof body.workspaceDir === 'string' && body.workspaceDir.trim()) {
+      if (hasWorkspace) {
         entry = await findEntryByWorkspace(body.workspaceDir);
-      } else if (patchId) {
+        if (entry && patchId && !entry.state.hasUndo(patchId)) entry = null;
+      }
+      if (!entry && patchId) {
         for (const candidate of workspaces.values()) {
           if (candidate.state.hasUndo(patchId)) {
             entry = candidate;
             break;
           }
         }
-      } else {
+      }
+      if (!entry && !patchId && !hasWorkspace) {
         entry = mostRecentlyActive();
       }
       if (!entry) return json(response, 200, { status: 'PATCH_NOT_FOUND' });
@@ -293,11 +297,16 @@ export function createEditorServer(context) {
   async function asset(url, response) {
     const docId = url.searchParams.get('docId');
     if (!docId) return json(response, 404, { error: 'DOC_NOT_FOUND' });
-    const matchingDocs = [];
+    const matchingEntries = [];
     for (const entry of workspaces.values()) {
-      if (entry.state.doc?.docId === docId) matchingDocs.push(entry.state.doc);
+      if (entry.state.doc?.docId === docId) matchingEntries.push(entry);
     }
-    if (!matchingDocs.length) return json(response, 404, { error: 'DOC_NOT_FOUND' });
+    if (!matchingEntries.length) return json(response, 404, { error: 'DOC_NOT_FOUND' });
+    matchingEntries.sort((a, b) => {
+      const connDiff = (b.state.isConnected() ? 1 : 0) - (a.state.isConnected() ? 1 : 0);
+      return connDiff !== 0 ? connDiff : b.lastActiveAt - a.lastActiveAt;
+    });
+    const matchingDocs = matchingEntries.map((entry) => entry.state.doc);
     const rawRel = url.searchParams.get('rel');
     if (!rawRel) return json(response, 400, { error: 'REL_MISSING' });
 

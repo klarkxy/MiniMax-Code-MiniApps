@@ -543,6 +543,44 @@ test('multi-workspace MCP routing for doc_status, doc_open, doc_read, doc_replac
     const readRevertedA = await rpcTool(base, 'doc_read', { workspaceDir: wsA });
     assert.equal(readRevertedA.blocks[1].markdown, 'Alpha line.');
 
+    // 6. /api/doc/undo-patch after switching to workspace B still resolves workspace A's patchId
+    const waitPatchA2 = sseA.waitFor('patch');
+    const replaceA2 = rpcTool(base, 'doc_replace', {
+      docId: openedA.json.docId,
+      blockId: readRevertedA.blocks[1].blockId,
+      markdown: 'Alpha switched.',
+      baseRev: readRevertedA.rev,
+    });
+    const patchEvtA2 = await waitPatchA2;
+    await postJson(base, '/api/doc/patch-ack', {
+      patchId: patchEvtA2.patch.patchId,
+      status: 'APPLIED',
+      blocks: [
+        { bnId: 'a1', type: 'heading', level: 1, markdown: '# A' },
+        { bnId: 'a2', type: 'paragraph', level: 0, markdown: 'Alpha switched.' },
+      ],
+    });
+    const replaceRes2 = await replaceA2;
+    assert.equal(replaceRes2.status, 'APPLIED');
+
+    const waitUndoA2 = sseA.waitFor('patch');
+    const undoFromWsB = postJson(base, '/api/doc/undo-patch', {
+      patchId: replaceRes2.patchId,
+      workspaceDir: wsB,
+    });
+    const undoEvtA2 = await waitUndoA2;
+    await postJson(base, '/api/doc/patch-ack', {
+      patchId: undoEvtA2.patch.patchId,
+      status: 'APPLIED',
+      blocks: [
+        { bnId: 'a1', type: 'heading', level: 1, markdown: '# A' },
+        { bnId: 'a2', type: 'paragraph', level: 0, markdown: 'Alpha line.' },
+      ],
+    });
+    const undoFromWsBRes = await undoFromWsB;
+    assert.equal(undoFromWsBRes.status, 200);
+    assert.equal(undoFromWsBRes.json.status, 'APPLIED');
+
     sseA.close();
     sseB.close();
   } finally {

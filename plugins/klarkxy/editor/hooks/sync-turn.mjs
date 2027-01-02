@@ -116,14 +116,20 @@ function normPath(value) {
   } catch {
     real = abs;
   }
-  const trimmed = real.replace(/[\\/]+$/, '');
+  const trimmed = real.replace(/[\\/]+$/, '') || real;
   return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+function isUnder(child, parent) {
+  if (child === parent) return true;
+  const prefix = parent === path.sep ? '' : parent;
+  return child.startsWith(prefix + path.sep);
 }
 
 function sameTree(a, b) {
   const one = normPath(a);
   const two = normPath(b);
-  return one === two || one.startsWith(two + path.sep) || two.startsWith(one + path.sep);
+  return isUnder(one, two) || isUnder(two, one);
 }
 
 function loadLiveCandidates() {
@@ -172,7 +178,7 @@ function pickBestLive(candidates, cwd) {
       if (!sameTree(trimmedCwd, workspace)) continue;
       const normWs = normPath(workspace);
       const isExact = normCwd === normWs ? 1 : 0;
-      const cwdInsideWs = isExact || normCwd.startsWith(normWs + path.sep) ? 1 : 0;
+      const cwdInsideWs = isUnder(normCwd, normWs) ? 1 : 0;
       scored.push({
         live,
         hasWorkspace: 1,

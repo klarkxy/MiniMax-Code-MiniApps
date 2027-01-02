@@ -2,6 +2,8 @@ const EXTERNAL_SCHEME = /^(?:https?|mailto):/i;
 const WINDOWS_DRIVE_ABS = /^[a-zA-Z]:[\\/]/;
 const ANY_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const MARKDOWN_EXT = /\.(?:md|markdown)$/i;
+const EXT_SUFFIX = /\.[a-z0-9]{1,10}$/i;
+const MARKDOWN_BEFORE_QUERY_OR_HASH = /^(.+?\.(?:md|markdown))(?=[?#])/i;
 
 export type LinkTarget =
   | { kind: 'ignore' }
@@ -144,6 +146,35 @@ export function basenamePath(filePath: string): string {
   return parts[parts.length - 1] ?? clean;
 }
 
+function splitLocalTarget(trimmed: string): { decodedPath: string; hash: string } {
+  const fullDecoded = safeDecodeURIComponent(trimmed).trim();
+  if (MARKDOWN_EXT.test(fullDecoded)) {
+    return { decodedPath: fullDecoded, hash: '' };
+  }
+
+  const mdMatch = trimmed.match(MARKDOWN_BEFORE_QUERY_OR_HASH);
+  if (mdMatch) {
+    const rawPath = mdMatch[1];
+    const suffix = trimmed.slice(rawPath.length);
+    const hashIdx = suffix.indexOf('#');
+    const hash = hashIdx >= 0 ? safeDecodeURIComponent(suffix.slice(hashIdx + 1)).trim() : '';
+    return { decodedPath: safeDecodeURIComponent(rawPath).trim(), hash };
+  }
+
+  const hashIdx = trimmed.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const hash = hashIdx >= 0 ? safeDecodeURIComponent(trimmed.slice(hashIdx + 1)).trim() : '';
+  const queryIdx = beforeHash.indexOf('?');
+  const rawPath = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+  const decodedPath = safeDecodeURIComponent(rawPath).trim();
+
+  if (decodedPath && !EXT_SUFFIX.test(decodedPath) && EXT_SUFFIX.test(fullDecoded)) {
+    return { decodedPath: fullDecoded, hash: '' };
+  }
+
+  return { decodedPath, hash };
+}
+
 export function classifyLink(
   rawUrl: string,
   currentDocPath: string,
@@ -186,13 +217,8 @@ export function classifyLink(
     return { kind: 'unsupported', raw: trimmed };
   }
 
-  // Split #hash and ?query from local path
-  const hashIdx = trimmed.indexOf('#');
-  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-  const hash = hashIdx >= 0 ? safeDecodeURIComponent(trimmed.slice(hashIdx + 1)).trim() : '';
-  const queryIdx = beforeHash.indexOf('?');
-  const rawPath = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
-  const decodedPath = safeDecodeURIComponent(rawPath).trim();
+  // Split #hash and ?query from local path, preserving literal '#' or '?' in filenames
+  const { decodedPath, hash } = splitLocalTarget(trimmed);
 
   if (!decodedPath) {
     return hash ? { kind: 'anchor', hash } : { kind: 'ignore' };

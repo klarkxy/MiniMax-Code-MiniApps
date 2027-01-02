@@ -17,6 +17,7 @@ import { SelectionMenu } from './selection-menu';
 import { Toolbar } from './toolbar';
 import { useAppearance } from './appearance';
 import { useWorkspace } from './workspace';
+import { sameFilePath } from './file-tree';
 import { classifyLink, findHeadingBlockId } from './links';
 import { createCustomLinkToolbar } from './link-toolbar';
 
@@ -122,29 +123,37 @@ export function App() {
   }, [count]);
 
   const openPath = useCallback(
-    async (path: string, create: boolean, workspaceDir?: string) => {
+    async (
+      path: string,
+      create: boolean,
+      workspaceDir?: string,
+    ): Promise<'OPENED' | 'SUPERSEDED' | 'FAILED'> => {
       const bridge = bridgeRef.current;
-      if (!bridge) return false;
+      if (!bridge) return 'FAILED';
       const effectiveWorkspace = workspaceDir !== undefined ? workspaceDir : workspaceRef.current;
+      const startSeq = bridge.openSeq;
       try {
         const opened = await bridge.openDocument(path, create, effectiveWorkspace || undefined);
-        if (!opened) return false;
+        if (!opened || opened.superseded) return 'SUPERSEDED';
         setDocPath(opened.docPath);
         docPathRef.current = opened.docPath;
+        setBanner(null);
         const mirrored = await bridge.start({
           docId: opened.docId,
           docPath: opened.docPath,
         });
+        if (!bridge.isOpenCurrent(opened.seq)) return 'SUPERSEDED';
         const folded = (mirrored?.blocks ?? [])
           .filter((block: any) => block.folded)
           .map((block: any) => block.bnId);
         seedFolded(folded);
         bridge.setFolded(folded);
         count();
-        return true;
+        return 'OPENED';
       } catch (error) {
+        if (bridge.openSeq !== startSeq + 1) return 'SUPERSEDED';
         setToast('打开失败：' + String(error));
-        return false;
+        return 'FAILED';
       }
     },
     [count],
@@ -168,8 +177,13 @@ export function App() {
         return;
       }
       if (target.kind === 'markdown') {
-        const ok = await openPath(target.path, false, workspaceRef.current);
-        if (ok && target.hash) {
+        const currentDoc = docPathRef.current || bridgeRef.current?.docPath || '';
+        if (currentDoc && sameFilePath(target.path, currentDoc)) {
+          if (target.hash) scrollToHeading(target.hash);
+          return;
+        }
+        const status = await openPath(target.path, false, workspaceRef.current);
+        if (status === 'OPENED' && target.hash) {
           requestAnimationFrame(() => {
             requestAnimationFrame(() => {
               scrollToHeading(target.hash);
@@ -205,13 +219,14 @@ export function App() {
   const handleOpenRequest = useCallback(
     async (request: any) => {
       const reqWorkspace = request.workspaceDir || workspaceRef.current || undefined;
-      const ok = await openPath(request.path, request.createIfMissing === true, reqWorkspace);
+      const status = await openPath(request.path, request.createIfMissing === true, reqWorkspace);
+      if (status === 'SUPERSEDED') return;
       await fetch('/api/doc/open-ack', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           requestId: request.requestId,
-          status: ok ? 'OPENED' : 'FAILED',
+          status: status === 'OPENED' ? 'OPENED' : 'FAILED',
           docPath: request.path,
           workspaceDir: reqWorkspace,
         }),
@@ -267,7 +282,9 @@ export function App() {
     if (!bridge) return;
 
     let cancelled = false;
+    setBanner(null);
     bridge.connect(workspace);
+    const restoreSeq = bridge.openSeq;
 
     void (async () => {
       const url = workspace
@@ -276,15 +293,17 @@ export function App() {
       const current = await fetch(url)
         .then((response) => (response.ok ? response.json() : null))
         .catch(() => null);
-      if (cancelled) return;
+      if (cancelled || !bridge.isOpenCurrent(restoreSeq)) return;
 
       if (
         (current?.status === 'OPEN' || current?.status === 'RECENT' || current?.status === 'AUTO') &&
         current?.docPath
       ) {
         setModal(null);
-        const ok = await openPath(current.docPath, false, workspace);
-        if (cancelled || ok) return;
+        const status = await openPath(current.docPath, false, workspace);
+        if (cancelled || status === 'OPENED' || status === 'SUPERSEDED') return;
+      } else if (!bridge.isOpenCurrent(restoreSeq)) {
+        return;
       }
 
       if (cancelled) return;

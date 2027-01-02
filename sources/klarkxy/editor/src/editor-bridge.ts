@@ -122,11 +122,12 @@ export function createEditorBridge(editor: any, options: any) {
 
   const mirror = async () => {
     if (!docId) return null;
+    const reqDocId = docId;
     const dirty = edited;
     const seq = editSeq;
     const payload: any = {
       clientId: 'page',
-      docId,
+      docId: reqDocId,
       workspaceDir: activeWorkspace || undefined,
       edited: dirty,
       activeBlockId: options.activeBlockId?.() ?? null,
@@ -138,6 +139,7 @@ export function createEditorBridge(editor: any, options: any) {
     if (foldedIds) payload.foldedBnIds = foldedIds;
     try {
       const result = await post('/api/doc/mirror', payload);
+      if (reqDocId !== docId) return result;
       if (result?.ok !== true) {
         options.onMirrorError?.(result?.error ?? 'MIRROR_FAILED');
         return result;
@@ -159,12 +161,29 @@ export function createEditorBridge(editor: any, options: any) {
     }, 150);
   };
 
+  const deactivateDocument = () => {
+    if (mirrorTimer) {
+      clearTimeout(mirrorTimer);
+      mirrorTimer = null;
+    }
+    setDocIdentity('', '');
+    foldedIds = null;
+    pending.clear();
+    shortIds.clear();
+    edited = false;
+    options.onPending?.([]);
+  };
+
   let connected = false;
   const connect = (workspaceDir?: string) => {
     if (workspaceDir !== undefined) {
       const next = String(workspaceDir ?? '').trim();
-      if (next !== activeWorkspace) openReqSeq += 1;
-      activeWorkspace = next;
+      if (next !== activeWorkspace) {
+        if (docId && edited) void mirror();
+        deactivateDocument();
+        openReqSeq += 1;
+        activeWorkspace = next;
+      }
     }
     if (connected && connectedWorkspace === activeWorkspace) return;
     if (source) {
@@ -192,7 +211,11 @@ export function createEditorBridge(editor: any, options: any) {
   const setWorkspace = (workspaceDir: string) => {
     const next = String(workspaceDir ?? '').trim();
     if (next === activeWorkspace && connected && connectedWorkspace === next) return;
-    if (next !== activeWorkspace) openReqSeq += 1;
+    if (next !== activeWorkspace) {
+      if (docId && edited) void mirror();
+      deactivateDocument();
+      openReqSeq += 1;
+    }
     activeWorkspace = next;
     if (connected) {
       connect(activeWorkspace);
@@ -214,7 +237,7 @@ export function createEditorBridge(editor: any, options: any) {
       createIfMissing,
       workspaceDir: effectiveWorkspace || undefined,
     });
-    if (reqSeq !== openReqSeq) return null;
+    if (reqSeq !== openReqSeq) return { superseded: true as const };
     if (response.status !== 'OPENED') throw new Error(response.status);
     // Update docId synchronously BEFORE editor.replaceBlocks so BlockNote's resolveFileUrl reads the new docId.
     setDocIdentity(response.docId, response.docPath);
@@ -226,21 +249,12 @@ export function createEditorBridge(editor: any, options: any) {
     applier.suppress(() => {
       editor.replaceBlocks(editor.document, parsed.length ? parsed : [{ type: 'paragraph' }]);
     });
-    return response;
+    return { superseded: false as const, seq: reqSeq, ...response };
   };
 
   const clearDocument = () => {
     openReqSeq += 1;
-    if (mirrorTimer) {
-      clearTimeout(mirrorTimer);
-      mirrorTimer = null;
-    }
-    setDocIdentity('', '');
-    foldedIds = null;
-    pending.clear();
-    shortIds.clear();
-    edited = false;
-    options.onPending?.([]);
+    deactivateDocument();
     applier.suppress(() => {
       editor.replaceBlocks(editor.document, [{ type: 'paragraph' }]);
     });
@@ -294,7 +308,7 @@ export function createEditorBridge(editor: any, options: any) {
       foldedIds = ids;
     },
     markEdit: () => {
-      if (applier.inside()) return;
+      if (applier.inside() || !docId) return;
       markDirty();
       schedule();
     },
@@ -303,11 +317,15 @@ export function createEditorBridge(editor: any, options: any) {
       if (block) lastTypedAt.set(block.id, Date.now());
     },
     shortIdOf: (bnId: string) => shortIds.get(bnId) ?? bnId,
+    isOpenCurrent: (seq: number) => seq === openReqSeq,
     async undo(patchId: string) {
       await post('/api/doc/undo-patch', {
         patchId,
         workspaceDir: activeWorkspace || undefined,
       }).catch(() => {});
+    },
+    get openSeq() {
+      return openReqSeq;
     },
     get docId() {
       return docId;
