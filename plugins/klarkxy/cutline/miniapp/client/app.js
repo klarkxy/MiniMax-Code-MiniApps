@@ -65,7 +65,7 @@ const DEFAULT_PROPS = {
   cornerRadius: 0,                             // px, rounded corners (PiP look)
   blend: "normal",                             // canvas blend mode
   chromaKey: "", chromaTolerance: 26, chromaSoftness: 12,  // green-screen key
-  bgRemove: false,                             // AI person cut-out (MediaPipe)
+  bgRemove: false,                             // legacy AI person cut-out (unavailable offline)
   shake: 0, shakeSpeed: 8,                     // handheld/impact camera shake (px)
   rgbSplit: 0,                                 // chromatic aberration (px)
   grain: 0,                                    // film grain (%)
@@ -696,6 +696,7 @@ function clearTrackSolo({ restore = false } = {}) {
   }
   state.soloId = null;
   state.soloRestore = null;
+  bgRemoveNoticed = false;
 }
 function toggleTrackSolo(id) {
   if (!TRACK_IDS.has(id)) return;
@@ -1814,6 +1815,7 @@ function applyProject(data, opts = {}) {
   state.untargetedTracks = new Set(project.untargetedTracks);
   state.soloId = null;
   state.soloRestore = null;
+  bgRemoveNoticed = false;
   // One-shot migration for projects saved before props.pan existed. Gated by
   // panSchema so a later write that omits pan:0 (compact MCP / agent rebuild)
   // does not re-hard-pan a deliberately centered stem.
@@ -6962,7 +6964,12 @@ function renderInspector(lite) {
         <button class="btn tiny${p.chromaKey ? "" : " toggle on"}" data-action="keyoff" title="${T("Disable chroma key")}">off</button>`, "", "chromaKey")}
       ${slider("chromaTolerance", 0, 100, 1, p.chromaTolerance)}
       ${slider("chromaSoftness", 0, 100, 1, p.chromaSoftness)}
-      ${check(T("AI bg remove"), "bgRemove", p.bgRemove)}
+      ${row(T("AI bg remove"), p.bgRemove
+        ? `<input type="checkbox" data-k="bgRemove" checked title="${escapeHtml(T("Uncheck to disable AI background removal before exporting"))}">`
+        : `<input type="checkbox" data-k="bgRemove" disabled title="${escapeHtml(T("AI background removal is unavailable offline. Use chroma key instead."))}">`)}
+      <div class="insp-note">${p.bgRemove
+        ? T("AI background removal is unavailable offline — uncheck to disable it before exporting, or use chroma key manually.")
+        : T("AI background removal is unavailable offline. Use chroma key instead.")}</div>
     </div>`;
   }
   if (c.kind === "video" || c.kind === "audio") {
@@ -7157,6 +7164,17 @@ function renderInspector(lite) {
         state.dirtyTimeline = true; inspPropGen++;
         if (k === "matte") renderInspector();
       }
+      else if (k === "bgRemove") {
+        if (v) {
+          input.checked = false;
+          toast(T("AI background removal is unavailable offline. Use chroma key instead."));
+          return;
+        }
+        c.props.bgRemove = false;
+        state.dirtyTimeline = true;
+        renderInspector();
+        if (els.exportSetup && !els.exportSetup.classList.contains("hidden")) syncExportRangeUi();
+      }
       else { c.props[k] = v; if (k === "text") state.dirtyTimeline = true; }
       const valEl = els.inspector.querySelector(`[data-val="${k}"]`);
       if (valEl) valEl.textContent = input.value + (valEl.dataset.unit || "");
@@ -7344,7 +7362,9 @@ function syncInspectorOffClip(c) {
   for (const input of els.inspector.querySelectorAll("[data-k]")) {
     const k = input.dataset.k;
     if (input === active) continue; // don't yank focus mid-edit
-    input.disabled = locked || (ANIMATABLE.includes(k) && off && !!(c.keyframes?.[k]?.length));
+    input.disabled = locked
+      || (k === "bgRemove" && !c.props?.bgRemove)
+      || (ANIMATABLE.includes(k) && off && !!(c.keyframes?.[k]?.length));
   }
   for (const btn of els.inspector.querySelectorAll("[data-kfclear], [data-action], [data-style-open], [data-media-open], [data-norm-run], [data-duck-run], [data-duck-clear]"))
     btn.disabled = locked;
@@ -10626,55 +10646,17 @@ async function prepareSvgFrame(c, t) {
   } catch { }
 }
 
-/* ═════════════ AI BACKGROUND REMOVAL (MediaPipe selfie segmentation) ════════
-   Loaded lazily from CDN the first time a clip sets props.bgRemove. Produces a
-   per-clip person mask consumed by the pixel pipeline below. Degrades politely
-   when offline. */
-const bgSeg = { seg: null, loading: null, failed: false, queue: Promise.resolve(), masks: new Map() };
-function loadScript(src) {
-  return new Promise((res, rej) => {
-    const s = document.createElement("script");
-    s.src = src; s.onload = res; s.onerror = () => rej(new Error("script load failed: " + src));
-    document.head.appendChild(s);
-  });
-}
-function ensureBgSeg() {
-  if (bgSeg.seg || bgSeg.failed) return bgSeg.loading || Promise.resolve();
-  if (!bgSeg.loading) {
-    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation";
-    bgSeg.loading = loadScript(`${base}/selfie_segmentation.js`).then(() => {
-      const seg = new SelfieSegmentation({ locateFile: (f) => `${base}/${f}` });
-      seg.setOptions({ modelSelection: 1 });
-      seg.onResults((r) => {
-        if (!bgSeg.currentClip) return;
-        let cv = bgSeg.masks.get(bgSeg.currentClip);
-        if (!cv) { cv = document.createElement("canvas"); bgSeg.masks.set(bgSeg.currentClip, cv); }
-        cv.width = r.segmentationMask.width; cv.height = r.segmentationMask.height;
-        cv.getContext("2d").drawImage(r.segmentationMask, 0, 0);
-      });
-      bgSeg.seg = seg;
-    }).catch(() => {
-      bgSeg.failed = true;
-      toast(T("Background removal unavailable — couldn't load MediaPipe (offline?). Using chroma key still works."));
-    });
-  }
-  return bgSeg.loading;
-}
-/* Serialize sends; returns a promise that resolves once the mask is refreshed.
-   Preview calls are dropped while one is in flight (masks lag a frame at most);
-   the exporter passes force=true and awaits the exact mask. */
-bgSeg.pending = 0;
-function requestMask(clipId, el, force = false) {
-  ensureBgSeg();
-  if (!bgSeg.seg) return bgSeg.loading || Promise.resolve();
-  if (!force && bgSeg.pending > 0) return Promise.resolve();
-  bgSeg.pending++;
-  bgSeg.queue = bgSeg.queue.then(async () => {
-    if ((el.videoWidth || el.naturalWidth || 0) === 0) return;
-    bgSeg.currentClip = clipId;
-    try { await bgSeg.seg.send({ image: el }); } catch { }
-  }).finally(() => { bgSeg.pending--; });
-  return bgSeg.queue;
+/* ═════════════ AI BACKGROUND REMOVAL (unavailable offline) ════════
+   Remote MediaPipe CDN scripts are removed so the Mini App stays strictly
+   offline and never injects third-party scripts into its top-level document.
+   Historical projects that carry props.bgRemove: true keep their raw data
+   intact, display a single capability-unavailable notice in preview, and
+   must disable the effect before exporting. Offline chroma key stays intact. */
+let bgRemoveNoticed = false;
+function noteBgRemoveUnavailable() {
+  if (bgRemoveNoticed || state.exporting) return;
+  bgRemoveNoticed = true;
+  toast(T("AI background removal is unavailable offline. Disable it on affected clips or use chroma key instead."));
 }
 
 /* ═══════════ PIXEL PIPELINE (chroma key · temperature · tint · mask) ═══════
@@ -10754,9 +10736,8 @@ function drawAdjust(c, W, H, t) {
   ctx2d.restore();
   return p;
 }
-function needsPixelPass(p, c) {
-  return !!(p.chromaKey || p.temperature || p.tint || p.rgbSplit > 0 ||
-    (p.bgRemove && bgSeg.masks.get(c.id)));
+function needsPixelPass(p) {
+  return !!(p.chromaKey || p.temperature || p.tint || p.rgbSplit > 0);
 }
 function hexToRgb(hex) {
   const n = parseInt(String(hex).replace("#", ""), 16) || 0;
@@ -10866,12 +10847,6 @@ function pixelPassGL(c, p, src, sx, sy, sw, sh, w, h, dw) {
   if (stage.height < h) stage.height = h;
   g.clearRect(0, 0, w, h);
   g.drawImage(src, sx, sy, sw, sh, 0, 0, w, h);
-  const mask = p.bgRemove ? bgSeg.masks.get(c.id) : null;
-  if (mask && mask.width) {
-    g.globalCompositeOperation = "destination-in";
-    g.drawImage(mask, 0, 0, w, h);
-    g.globalCompositeOperation = "source-over";
-  }
   const doKey = !!p.chromaKey, temp = +p.temperature || 0, tint = +p.tint || 0;
   const split = Math.round(clamp(+p.rgbSplit || 0, 0, 60) * (w / Math.max(1, dw)));
   const run = doKey || temp || tint || split > 0;
@@ -10921,12 +10896,6 @@ function pixelPass(c, p, src, sx, sy, sw, sh, dw, dh) {
   if (scratch.height !== h) scratch.height = h;
   scratchCtx.clearRect(0, 0, w, h);
   scratchCtx.drawImage(src, sx, sy, sw, sh, 0, 0, w, h);
-  const mask = p.bgRemove ? bgSeg.masks.get(c.id) : null;
-  if (mask && mask.width) {
-    scratchCtx.globalCompositeOperation = "destination-in";
-    scratchCtx.drawImage(mask, 0, 0, w, h);
-    scratchCtx.globalCompositeOperation = "source-over";
-  }
   const doKey = !!p.chromaKey, temp = +p.temperature || 0, tint = +p.tint || 0;
   const split = Math.round(clamp(+p.rgbSplit || 0, 0, 60) * (w / Math.max(1, dw)));
   if (doKey || temp || tint || split > 0) {
@@ -12467,8 +12436,7 @@ function drawClipPicture(c, W, H, t, layered) {
       ctx2d.roundRect(-dw / 2, -dh / 2, dw, dh, Math.min(+p.cornerRadius, dw / 2, dh / 2));
       ctx2d.clip();
     }
-    if (p.bgRemove && c.kind === "video") requestMask(c.id, src); // refresh person mask
-    if (p.bgRemove && c.kind === "image" && !bgSeg.masks.get(c.id)) requestMask(c.id, src);
+    if (p.bgRemove && (c.kind === "video" || c.kind === "image")) noteBgRemoveUnavailable();
     ctx2d.filter = buildFilter(p);
     const grade = activeGrade(c, p, t), matte = gradeMatte(c);
     let graded = null;
@@ -15858,6 +15826,49 @@ function syncExportEngineUi() {
     setNoteText(radio, wcOk ? T("WebCodecs (HW encode)") : T("Realtime (in-browser)"));
   }
 }
+function findActiveBgRemoveClip(fpsOverride) {
+  const r = exportRange(fpsOverride);
+  if (r.frames < 1 || r.end <= r.start) return null;
+  const eps = 1e-6;
+  for (const c of mediaClips()) {
+    if (!c || (c.kind !== "video" && c.kind !== "image")) continue;
+    if (!c.props?.bgRemove || !clipRenders(c)) continue;
+    const start = Number(c.start) || 0;
+    const end = start + Math.max(0, Number(c.duration) || 0);
+    if (start < r.end - eps && end > r.start + eps) return c;
+  }
+  return null;
+}
+function bgRemoveExportMessage(clip) {
+  const id = clip._src || clip.id || "?";
+  return T("Clip {id} uses AI background removal, which is unavailable offline. Disable AI bg remove on that clip (or adjust the export range / use chroma key) before exporting.", { id });
+}
+function syncExportWarnings() {
+  const warn = $("exportTrackWarn");
+  if (!warn) return;
+  const parts = [];
+  const disabled = TRACKS.filter((t) =>
+    !isTrackEnabled(t.id) && project.clips.some((c) => c.track === t.id)
+  ).map((t) => t.id);
+  if (disabled.length) {
+    // The track ids stay as they are: only the sentence around them is translated.
+    const list = disabled.join(", ");
+    parts.push(disabled.length === 1
+      ? T("Track {list} is disabled and will be omitted from the export.", { list })
+      : T("Tracks {list} are disabled and will be omitted from the export.", { list }));
+  }
+  // missing files export as their "Media offline" slate — say so before the render
+  const offUsed = project.media.filter((m) => isMediaOffline(m.id) && MediaLib.placements(usageDoc(), m.id).length);
+  if (offUsed.length) {
+    parts.push(offUsed.length === 1
+      ? T("“{name}” is offline and will export as “Media offline” — relink first (right-click in the bin → Relink…).", { name: offUsed[0].name })
+      : T("{n} files are offline and will export as “Media offline” — relink first (right-click in the bin → Relink…).", { n: offUsed.length }));
+  }
+  const bgClip = findActiveBgRemoveClip();
+  if (bgClip) parts.push(bgRemoveExportMessage(bgClip));
+  warn.textContent = parts.join(" ");
+  warn.classList.toggle("hidden", parts.length === 0);
+}
 async function openExportSetup() {
   if (state.exporting) return;
   // An in-app toast, not a native alert: a Host webview may swallow a modal
@@ -15872,30 +15883,6 @@ async function openExportSetup() {
   syncExportEngineUi();
   fillExportWcOpts();
   syncExportWcOpts();
-  const warn = $("exportTrackWarn");
-  const disabled = TRACKS.filter((t) =>
-    !isTrackEnabled(t.id) && project.clips.some((c) => c.track === t.id)
-  ).map((t) => t.id);
-  if (disabled.length && warn) {
-    // The track ids stay as they are: only the sentence around them is translated.
-    const list = disabled.join(", ");
-    warn.textContent = disabled.length === 1
-      ? T("Track {list} is disabled and will be omitted from the export.", { list })
-      : T("Tracks {list} are disabled and will be omitted from the export.", { list });
-    warn.classList.remove("hidden");
-  } else if (warn) {
-    warn.textContent = "";
-    warn.classList.add("hidden");
-  }
-  // missing files export as their "Media offline" slate — say so before the render
-  const offUsed = project.media.filter((m) => isMediaOffline(m.id) && MediaLib.placements(usageDoc(), m.id).length);
-  if (offUsed.length && warn) {
-    warn.textContent = (warn.textContent ? warn.textContent + " " : "") +
-      (offUsed.length === 1
-        ? T("“{name}” is offline and will export as “Media offline” — relink first (right-click in the bin → Relink…).", { name: offUsed[0].name })
-        : T("{n} files are offline and will export as “Media offline” — relink first (right-click in the bin → Relink…).", { n: offUsed.length }));
-    warn.classList.remove("hidden");
-  }
   fillExportRangeSelect();
   syncExportRangeUi();
   syncExportProfileVisibility();
@@ -15925,6 +15912,11 @@ function startChosenExport() {
   }
   if (exportRange().frames < 1) {
     toast(T("Export range is empty — IN/OUT is at or past the end of the timeline. Choose Entire timeline, or move the markers."));
+    return;
+  }
+  const bgClip = findActiveBgRemoveClip();
+  if (bgClip) {
+    toast(bgRemoveExportMessage(bgClip));
     return;
   }
   closeExportSetup();
@@ -15972,6 +15964,7 @@ function syncExportRangeUi() {
   if (note) note.textContent = exportRangeNoteText();
   const btn = $("btnStartExport");
   if (btn) btn.disabled = exportRange().frames < 1;
+  syncExportWarnings();
 }
 
 /* ── Fast export ── */
@@ -16617,7 +16610,7 @@ function exportDecodeEnd() {
  *  stays on the <video> path. Frames go to runtime.exportFrames for drawing. */
 async function exportDecodeFrame(c, t) {
   const d = runtime.exportDecode;
-  if (!d || c.kind !== "video" || evalProps(c, t).bgRemove) return false;
+  if (!d || c.kind !== "video") return false;
   let src = d.sources.get(c.id);
   if (src === undefined) {
     const m = getMedia(c.mediaId);
@@ -16825,15 +16818,11 @@ async function renderAudioMix(t0, t1) {
   return encodeWAV(await off.startRendering());
 }
 /* Frame-exact asset prep for the fast exporter: rasterize the SVG frame for
-   this exact time, and refresh AI person masks synchronously. */
+   this exact time. */
 async function prepareFrameAssets(t) {
   for (const c of mediaClips()) {
     if (!activeAt(c, t) || !clipRenders(c)) continue;
     if (c.kind === "svg") await prepareSvgFrame(c, t);
-    if (c.props?.bgRemove && (c.kind === "video" || c.kind === "image")) {
-      const el = c.kind === "video" ? getClipEl(c) : runtime.mediaAux.get(c.mediaId)?.img;
-      if (el) { try { await requestMask(c.id, el, true); } catch { } }
-    }
   }
 }
 /** opts.job: an agent's export job id — progress and the result go back to
@@ -16846,6 +16835,16 @@ async function prepareFrameAssets(t) {
 async function fastExport(opts = {}) {
   if (state.exporting) return { error: "an export is already running" };
   const job = opts.job || null;
+  const deliveries = opts.deliveries || (opts.delivery ? [{ delivery: opts.delivery }] : null);
+  const delivery = deliveries ? deliveries[0].delivery : null;
+  const fps = (delivery && delivery.fps) || projectFps();
+  const bgClip = findActiveBgRemoveClip(fps);
+  if (bgClip) {
+    const msg = bgRemoveExportMessage(bgClip);
+    if (job) await reportExportJob(job, { status: "failed", error: msg }, true);
+    else if (!opts.silent) toast(msg);
+    return { error: msg, cancelled: false };
+  }
   pause();
   state.exporting = true; state.rendering = true; renderCancelled = false;
   exportAbort = new AbortController();
@@ -16854,9 +16853,6 @@ async function fastExport(opts = {}) {
   els.exportProgress.style.width = "0%";
   els.exportNote.textContent = T("Rendering frames → ffmpeg. You can switch tabs; export continues.");
   restoreExportVideoState();
-  const deliveries = opts.deliveries || (opts.delivery ? [{ delivery: opts.delivery }] : null);
-  const delivery = deliveries ? deliveries[0].delivery : null;
-  const fps = (delivery && delivery.fps) || projectFps();
   let result = null;
   const { start: t0, end: t1, frames } = beginExportWindow(fps);
   let sessId = null;
@@ -17237,6 +17233,8 @@ async function runExportJob(ticket) {
   exportRangeForced = ticket.range || (hasWorkArea() ? "in-out" : "entire");
   try {
     if (exportRange().frames < 1) return fail("the export range is empty — IN/OUT is at or past the end of the timeline");
+    const bgClip = findActiveBgRemoveClip();
+    if (bgClip) return fail(bgRemoveExportMessage(bgClip));
     reportExportJob(ticket.id, { progress: 0 }, true);
     // an explicit profile wins; then the job's delivery spec, the project's, else the raw default
     const want = ticket.profile || ticket.deliveries ? null : ticket.delivery || project.delivery || null;
@@ -17541,6 +17539,8 @@ function waitEncodeQueue(encoder, max = 2, { signal, getError } = {}) {
 }
 async function webCodecsExport() {
   if (state.exporting) return;
+  const bgClip = findActiveBgRemoveClip();
+  if (bgClip) { toast(bgRemoveExportMessage(bgClip)); return; }
   await detectWebCodecs();
   if (!state.webCodecs) { startExport(); return; }
   pause();
@@ -17692,6 +17692,8 @@ function pickMime() {
 async function startExport() {
   if (state.exporting) return;
   if (!project.clips.length) { toast(T("Timeline is empty — add some clips first.")); return; }
+  const bgClip = findActiveBgRemoveClip();
+  if (bgClip) { toast(bgRemoveExportMessage(bgClip)); return; }
   const mime = pickMime();
   if (!mime) { toast(T("MediaRecorder is not supported in this browser.")); return; }
   ensureAudio();
@@ -17812,6 +17814,11 @@ $("dlvBatchTypical")?.addEventListener("click", () => {
 function exportPreflight() {
   if (exportRange().frames < 1) {
     toast(T("Export range is empty — IN/OUT is at or past the end of the timeline. Choose Entire timeline, or move the markers."));
+    return false;
+  }
+  const bgClip = findActiveBgRemoveClip();
+  if (bgClip) {
+    toast(bgRemoveExportMessage(bgClip));
     return false;
   }
   return true;

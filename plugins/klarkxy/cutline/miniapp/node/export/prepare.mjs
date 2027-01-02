@@ -379,19 +379,54 @@ export function createExportJobs({ dataDir, pluginRoot, logger }) {
       throw new Error('the timeline is empty — there is nothing to export');
     }
 
-    // Background removal needs a model the renderer would have to download.
-    // The standalone renderer has no network access, so a clip that uses it
-    // is refused here instead of being rendered without its mask. The check
-    // covers the compositions the timeline draws, not only its own clips.
+    // AI background removal is unavailable offline (remote MediaPipe scripts
+    // are disallowed). Refuse export whenever an enabled video/image clip
+    // (including inside compositions) uses bgRemove within the effective
+    // render range, instructing the user to disable or adjust it manually.
     const renderClips = collectRenderClips(doc);
-    const masked = renderClips.find(
-      (/** @type {any} */ clip) =>
-        clip && clip.props && clip.props.bgRemove && (clip.kind === 'video' || clip.kind === 'image'),
-    );
+    const disabledTracks = new Set(Array.isArray(doc.disabledTracks) ? doc.disabledTracks : []);
+    const clipRendersInDoc = (/** @type {any} */ clip) =>
+      Boolean(clip && clip.disabled !== true && !disabledTracks.has(clip.track));
+    let span = 0;
+    for (const clip of doc.clips) {
+      if (!clip || typeof clip !== 'object') continue;
+      const end = (Number(clip.start) || 0) + Math.max(0, Number(clip.duration) || 0);
+      if (Number.isFinite(end) && end > span) span = end;
+    }
+    const hasWorkArea = doc.inPoint != null || doc.outPoint != null;
+    const effectiveRange = range || (hasWorkArea ? 'in-out' : 'entire');
+    let rangeStart = 0;
+    let rangeEnd = span;
+    if (effectiveRange === 'in-out' && hasWorkArea) {
+      const rawStart = doc.inPoint != null && Number.isFinite(Number(doc.inPoint)) ? Number(doc.inPoint) : 0;
+      const rawEnd = doc.outPoint != null && Number.isFinite(Number(doc.outPoint)) ? Number(doc.outPoint) : span;
+      rangeStart = Math.min(Math.max(0, rawStart), span);
+      rangeEnd = Math.min(Math.max(rangeStart, rawEnd), span);
+    }
+    /** @type {any[]} */
+    let activeClips = [...doc.clips];
+    try {
+      const compLib = require(path.join(vendorDir, 'comp.js'));
+      if (compLib && typeof compLib.flatten === 'function') {
+        activeClips = activeClips.concat(compLib.flatten(doc, doc.clips, { renders: clipRendersInDoc }));
+      }
+    } catch {
+      activeClips = renderClips;
+    }
+    const masked = activeClips.find((/** @type {any} */ clip) => {
+      if (!clip || !clip.props || !clip.props.bgRemove) return false;
+      if (clip.kind !== 'video' && clip.kind !== 'image') return false;
+      const enabled = clip._comp ? clip._on !== false : clipRendersInDoc(clip);
+      if (!enabled) return false;
+      const cStart = Number(clip.start) || 0;
+      const cEnd = cStart + Math.max(0, Number(clip.duration) || 0);
+      return rangeEnd > rangeStart && cStart < rangeEnd - 1e-6 && cEnd > rangeStart + 1e-6;
+    });
     if (masked) {
+      const clipId = masked._src || masked.id;
       throw new Error(
-        `clip ${masked.id} uses background removal, and the standalone renderer cannot download the model it needs. ` +
-          'Remove the background-removal effect from that clip, or render it with fablecut_export in the editor.',
+        `clip ${clipId} uses background removal, which is unavailable offline. ` +
+          'Disable the background-removal effect on that clip (or adjust the export range / use chroma key) before exporting.',
       );
     }
 
