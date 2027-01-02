@@ -233,12 +233,12 @@ const TOOLS = [
   },
   {
     name: "fablecut_analyze_reference",
-    description: "Analyze a reference video into an edit blueprint: shot cuts with energy, beats/BPM, loudness, the drop and its music; external local paths must be audio/video.",
+    description: "Analyze a reference video: cuts, beats/BPM, loudness, drop and music; external local paths must be audio/video.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "An absolute file path (copied into media/) or '/media/…' src" },
-        threshold: { type: "number", description: "Scene-cut sensitivity 0–1 (default adaptive)" },
+        threshold: { type: "number", exclusiveMinimum: 0, maximum: 1, description: "Scene-cut sensitivity (0, 1] (default adaptive)" },
         registerMusic: { type: "boolean", description: "Extract the music (default true)" },
       },
       required: ["path"],
@@ -1739,6 +1739,8 @@ async function callTool(name, args, attempt = 0) {
       return `${head}${changed ? ` (revision ${proj.revision})` : " — nothing changed"}:\n` + report.join("\n");
     }
     case "fablecut_analyze_reference": {
+      const { analyze, validateSceneThreshold } = require("./analyze.js");
+      const threshold = validateSceneThreshold(args.threshold);
       let src = args.path || "";
       let file = /^\/media\//i.test(src)
         ? folderFile(MEDIA_DIR, path.join(MEDIA_DIR, entryRel(src, "/media/")), "managed media reference")
@@ -1754,9 +1756,8 @@ async function callTool(name, args, attempt = 0) {
       if (!within(realPath(file), realPath(MEDIA_DIR))) {
         file = copyToMedia(file, path.basename(file));
       }
-      const { analyze } = require("./analyze.js");
       const bp = await analyze(file, {
-        threshold: args.threshold,
+        threshold,
         music: args.registerMusic !== false,
         musicDir: MEDIA_DIR,
         srcUrl: "/media/" + encodeURIComponent(path.basename(file)),

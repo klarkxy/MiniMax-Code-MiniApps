@@ -167,11 +167,29 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
     broadcast("proxy", JSON.stringify({ src, status: { state: "none" } }));
     return n;
   }
-  /** A proxy file to serve, by its name — only straight names inside dir. */
+function pathKey(p) {
+  const s = String(p || "");
+  const plain = s.startsWith("\\\\?\\") ? s.slice(4) : s;
+  return process.platform === "win32" ? plain.toLowerCase() : plain;
+}
+function isStrictlyWithin(child, parent) {
+  const c = pathKey(child), p = pathKey(parent);
+  if (!c || !p || c === p) return false;
+  return c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+
+/** A proxy file to serve, by its name — only straight regular files inside dir. */
   function file(name) {
-    if (!name || /[\\/]/.test(name) || name.startsWith(".") || !/\.mp4$/i.test(name)) return null;
+    if (typeof name !== "string" || !name || /[\\/]/.test(name) || name.startsWith(".") || !/\.mp4$/i.test(name)) return null;
     const full = path.join(dir, name);
-    try { return fs.statSync(full).isFile() ? full : null; } catch { return null; }
+    try {
+      const actualRoot = fs.realpathSync.native(dir);
+      const actualFile = fs.realpathSync.native(full);
+      if (!isStrictlyWithin(actualFile, actualRoot)) return null;
+      return fs.statSync(actualFile).isFile() ? actualFile : null;
+    } catch {
+      return null;
+    }
   }
 
   return { status, start, remove, cancel, file, HEIGHTS, DEFAULT_HEIGHT };

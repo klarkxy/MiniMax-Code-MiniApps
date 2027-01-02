@@ -56,11 +56,24 @@ async function probe(file) {
   };
 }
 
+/* ── Scene-cut threshold validation ── */
+function validateSceneThreshold(threshold, { required = false } = {}) {
+  if (threshold === undefined) {
+    if (required) throw new Error("threshold must be a finite number in (0, 1]");
+    return undefined;
+  }
+  if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+    throw new Error("threshold must be a finite number in (0, 1]");
+  }
+  return threshold;
+}
+
 /* ── Shot boundaries via ffmpeg scene-change scores ── */
 async function detectCuts(file, threshold) {
+  const validThreshold = validateSceneThreshold(threshold, { required: true });
   const r = await run("ffmpeg", [
     "-hide_banner", "-nostats", "-i", file,
-    "-vf", `select='gt(scene,${threshold})',metadata=print:file=-`,
+    "-vf", `select='gt(scene,${String(validThreshold)})',metadata=print:file=-`,
     "-an", "-f", "null", "-",
   ]);
   // stdout pairs: "frame:0 pts:… pts_time:4.100" then "lavfi.scene_score=0.482"
@@ -339,13 +352,14 @@ async function frameGrid(file, { frames = 12, cols = null, from = 0, to, width =
          musicDir   — where the extracted music file goes (default: next to file)
          srcUrl     — how `source`/`music` are reported (e.g. "/media/ref.mp4") */
 async function analyze(file, opts = {}) {
+  const validThreshold = validateSceneThreshold(opts && opts.threshold);
   if (!fs.existsSync(file)) throw new Error("File not found: " + file);
   const info = await probe(file);
 
   // shots — adaptive threshold: relax until the cut density looks like an edit
   let cuts = [], threshold = null;
   if (info.hasVideo) {
-    const tries = opts.threshold ? [opts.threshold] : [0.30, 0.20, 0.12];
+    const tries = validThreshold !== undefined ? [validThreshold] : [0.30, 0.20, 0.12];
     for (const t of tries) {
       threshold = t;
       cuts = await detectCuts(file, t);
@@ -413,7 +427,7 @@ async function analyze(file, opts = {}) {
   };
 }
 
-module.exports = { analyze, frame, frameGrid };
+module.exports = { analyze, detectCuts, frame, frameGrid, validateSceneThreshold };
 
 /* ── CLI ──
    Upstream also exposes a `node analyze.js <video>` command that writes a

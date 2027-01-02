@@ -22,7 +22,7 @@ const os = require("os");
 const path = require("path");
 const { spawn, spawnSync, execFile } = require("./processes.js");
 
-const { analyze, frame, frameGrid } = require("./analyze");
+const { analyze, frame, frameGrid, validateSceneThreshold } = require("./analyze");
 const {
   PROFILES_FILE,
   loadEncodeProfiles,
@@ -222,23 +222,56 @@ function run(cmd, args) {
   });
 }
 
+function pathKey(p) {
+  const s = String(p || "");
+  const plain = s.startsWith("\\\\?\\") ? s.slice(4) : s;
+  return process.platform === "win32" ? plain.toLowerCase() : plain;
+}
+function isStrictlyWithin(child, parent) {
+  const c = pathKey(child), p = pathKey(parent);
+  if (!c || !p || c === p) return false;
+  return c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+}
+function resolveContainedFile(root, rel, { flat = false } = {}) {
+  if (typeof rel !== "string" || !rel) return null;
+  if (flat && /[\\/]/.test(rel)) return null;
+  if (path.isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) return null;
+  const segments = rel.split(/[\\/]/);
+  if (segments.some((seg) => !seg || seg === "." || seg === ".." || seg.startsWith("."))) return null;
+  const file = path.normalize(path.join(root, rel));
+  if (!isStrictlyWithin(file, path.normalize(root))) return null;
+  try {
+    const actualRoot = fs.realpathSync.native(root);
+    const actualFile = fs.realpathSync.native(file);
+    if (!isStrictlyWithin(actualFile, actualRoot)) return null;
+    return fs.statSync(actualFile).isFile() ? actualFile : null;
+  } catch { return null; }
+}
+
 /** A "/media/…" or "/library/…" src → an existing file inside that root, or null.
  *  Every src-accepting endpoint resolves through here: basename alone is not
  *  enough (library has subfolders) and a bare join is a traversal hole. */
 function resolveSrc(src) {
-  const p = decodeURIComponent(String(src || "").split("?")[0]);
+  let p;
+  try { p = decodeURIComponent(String(src || "").split("?")[0]); }
+  catch { return null; }
   const [root, rel] = p.startsWith("/media/") ? [MEDIA_DIR, p.slice(7)]
     : p.startsWith("/library/") ? [LIBRARY_DIR, p.slice(9)] : [null, null];
   if (!root || !rel) return null;
-  const file = path.normalize(path.join(root, rel));
-  if (!file.startsWith(path.normalize(root + path.sep))) return null;
-  try {
-    const actualRoot = fs.realpathSync.native(root);
-    const actualFile = fs.realpathSync.native(file);
-    const relative = path.relative(actualRoot, actualFile);
-    if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null;
-    return fs.statSync(actualFile).isFile() ? actualFile : null;
-  } catch { return null; }
+  return resolveContainedFile(root, rel);
+}
+
+/** A "/media/…" src → an existing regular file strictly inside MEDIA_DIR (never /library/). */
+function resolveMediaOnly(src) {
+  if (typeof src !== "string") return { error: "src must name an existing file under /media/", status: 400 };
+  let p;
+  try { p = decodeURIComponent(src.split("?")[0]); }
+  catch { return { error: "invalid src URL encoding", status: 400 }; }
+  if (!p.startsWith("/media/")) return { error: "src must name an existing file under /media/", status: 404 };
+  const file = resolveContainedFile(MEDIA_DIR, p.slice(7));
+  if (!file) return { error: "src must name an existing file under /media/", status: 404 };
+  const relPosix = path.relative(fs.realpathSync.native(MEDIA_DIR), file).split(path.sep).join("/");
+  return { file, relPosix, name: path.basename(file) };
 }
 
 /** An explicit absolute/relative path argument → an existing file, or null.
@@ -630,8 +663,14 @@ async function handleRequest(req, res) {
     sendJSON(res, 403, { error: "forbidden: request must come from this machine (bad Host or Origin header)" });
     return;
   }
-  const url = new URL(req.url, "http://localhost");
-  const p = decodeURIComponent(url.pathname);
+  let url, p;
+  try {
+    url = new URL(req.url, "http://localhost");
+    p = decodeURIComponent(url.pathname);
+  } catch {
+    sendJSON(res, 400, { error: "invalid request URL" });
+    return;
+  }
   // never serve dotfiles/dot-directories (.git, .gitignore, …)
   if (p.split(/[\\/]/).some((seg) => seg.startsWith("."))) { res.writeHead(403); res.end(); return; }
 
@@ -1212,28 +1251,46 @@ async function handleRequest(req, res) {
      POST body {src:"/media/ref.mp4", threshold?, music?} runs the analysis
      (seconds to ~a minute — decode-bound); GET ?src= returns the cached result. */
   if (p === "/api/analyze" && req.method === "GET") {
-    const src = decodeURIComponent(url.searchParams.get("src") || "");
-    const f = path.join(ANALYSIS_DIR, path.basename(src, path.extname(src)) + ".json");
-    if (!src || !fs.existsSync(f)) { sendJSON(res, 404, { error: "no cached analysis for that src — POST /api/analyze first" }); return; }
+    let src;
+    try { src = decodeURIComponent(url.searchParams.get("src") || ""); }
+    catch { sendJSON(res, 400, { error: "invalid src URL encoding" }); return; }
+    const f = src ? resolveContainedFile(ANALYSIS_DIR, path.basename(src, path.extname(src)) + ".json", { flat: true }) : null;
+    if (!f) { sendJSON(res, 404, { error: "no cached analysis for that src — POST /api/analyze first" }); return; }
     try { sendJSON(res, 200, JSON.parse(fs.readFileSync(f, "utf8"))); }
     catch (e) { sendJSON(res, 500, { error: String(e) }); }
     return;
   }
   if (p === "/api/analyze" && req.method === "POST") {
+    let opts;
+    try {
+      opts = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new Error("body must be a JSON object");
+    } catch {
+      sendJSON(res, 400, { error: "body must be valid JSON" });
+      return;
+    }
+    let threshold;
+    try {
+      threshold = validateSceneThreshold(opts.threshold);
+    } catch (e) {
+      sendJSON(res, 400, { error: e.message });
+      return;
+    }
+    const resolved = resolveMediaOnly(opts.src);
+    if (resolved.error) {
+      sendJSON(res, resolved.status, { error: resolved.error });
+      return;
+    }
     if (!HAS_FFMPEG) { sendJSON(res, 400, { error: "ffmpeg not found on PATH" }); return; }
     try {
-      const opts = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-      const name = path.basename(decodeURIComponent(opts.src || ""));
-      const file = path.join(MEDIA_DIR, name);
-      if (!name || !fs.existsSync(file)) { sendJSON(res, 404, { error: "src must name an existing file under /media/" }); return; }
-      const bp = await analyze(file, {
-        threshold: opts.threshold,
+      const bp = await analyze(resolved.file, {
+        threshold,
         music: opts.music !== false,
         musicDir: MEDIA_DIR,
-        srcUrl: "/media/" + encodeURIComponent(name),
+        srcUrl: "/media/" + resolved.relPosix.split("/").map(encodeURIComponent).join("/"),
       });
       if (bp.music) bp.music.src = "/media/" + encodeURIComponent(bp.music.name);
-      fs.writeFileSync(path.join(ANALYSIS_DIR, path.basename(name, path.extname(name)) + ".json"),
+      fs.writeFileSync(path.join(ANALYSIS_DIR, path.basename(resolved.name, path.extname(resolved.name)) + ".json"),
         JSON.stringify(bp, null, 2));
       sendJSON(res, 200, bp);
     } catch (e) { sendJSON(res, 500, { error: String(e) }); }
@@ -1421,7 +1478,9 @@ async function handleRequest(req, res) {
 
   /* Finished exports */
   if (p.startsWith("/exports/")) {
-    serveFile(req, res, path.join(EXPORTS_DIR, path.basename(p)), { managed: true });
+    const file = resolveContainedFile(EXPORTS_DIR, p.slice("/exports/".length), { flat: true });
+    if (!file) { res.writeHead(404); res.end("Not found"); return; }
+    serveFile(req, res, file, { managed: true });
     return;
   }
 
