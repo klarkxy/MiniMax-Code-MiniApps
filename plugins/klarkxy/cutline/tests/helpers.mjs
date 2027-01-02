@@ -8,7 +8,8 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, mkdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, existsSync, rmSync } from 'node:fs';
+import os from 'node:os';
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,8 +17,28 @@ import { fileURLToPath } from 'node:url';
 import { start } from '../miniapp/node/server.mjs';
 
 export const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-/** Keep test artifacts outside the installable package and the OS temp. */
-const FIXTURE_ROOT = process.env.FABLECUT_TEST_ROOT || path.resolve(PACKAGE_ROOT, '../../../.fablecut-acceptance/test-runs');
+/**
+ * Isolated root for test fixtures and per-run data directories.
+ * Uses FABLECUT_TEST_ROOT when explicitly supplied by the caller; otherwise
+ * creates a private temporary directory under os.tmpdir() and removes it on exit.
+ */
+const EXPLICIT_TEST_ROOT = process.env.FABLECUT_TEST_ROOT?.trim() || '';
+const OWNED_FIXTURE_ROOT = EXPLICIT_TEST_ROOT
+  ? null
+  : mkdtempSync(path.join(os.tmpdir(), 'cutline-test-runs-'));
+const FIXTURE_ROOT = EXPLICIT_TEST_ROOT || OWNED_FIXTURE_ROOT;
+
+function cleanupOwnedFixtureRoot() {
+  if (!OWNED_FIXTURE_ROOT) return;
+  try {
+    rmSync(OWNED_FIXTURE_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch {
+    /* best-effort cleanup of temp directory */
+  }
+}
+if (OWNED_FIXTURE_ROOT) {
+  process.once('exit', cleanupOwnedFixtureRoot);
+}
 
 /** Media fixtures need the real executable; CI runners may have Node and Git only. */
 const FFMPEG_AVAILABLE = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
@@ -27,7 +48,7 @@ export const FFMPEG_SKIP = FFMPEG_AVAILABLE ? false : 'FFmpeg is required for th
 /**
  * A directory for a test fixture. The fixtures are files the tests need to
  * exist (a clip outside the library, a Cutline data folder to import from);
- * they are written under the repository's .fablecut-acceptance/ directory.
+ * they are written under the isolated test root directory.
  *
  * @param {string} name
  * @returns {string}

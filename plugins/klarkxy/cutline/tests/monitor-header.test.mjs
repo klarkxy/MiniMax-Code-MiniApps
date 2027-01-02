@@ -14,6 +14,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -22,11 +23,21 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const require = createRequire(import.meta.url);
 
 /* The upstream modules read their data directory from the environment the
-   first time they are loaded, so it has to point at a scratch folder before
-   anything of theirs is required — otherwise a test writes into the package. */
-const SCRATCH_DIR = path.resolve(PACKAGE_ROOT, '../../../.fablecut-acceptance/monitor-header');
-fs.mkdirSync(SCRATCH_DIR, { recursive: true });
+   first time they are loaded, so it has to point at an isolated scratch folder
+   before anything of theirs is required — otherwise a test writes into the
+   package. */
+const TEST_BASE_DIR = process.env.FABLECUT_TEST_ROOT?.trim() || os.tmpdir();
+fs.mkdirSync(TEST_BASE_DIR, { recursive: true });
+const SCRATCH_DIR = fs.mkdtempSync(path.join(TEST_BASE_DIR, 'cutline-monitor-header-'));
 process.env.FABLECUT_DATA_DIR = SCRATCH_DIR;
+
+function cleanupScratch() {
+  try {
+    fs.rmSync(SCRATCH_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch { /* best-effort cleanup */ }
+}
+test.after(cleanupScratch);
+process.once('exit', cleanupScratch);
 
 const { startApp } = await import('./helpers.mjs');
 

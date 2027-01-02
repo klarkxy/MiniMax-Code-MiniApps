@@ -62,7 +62,7 @@ Cutline 是基于 [FableCut](https://github.com/ronak-create/FableCut) 的社区
 
 - **状态：** 工程、媒体副本、版本、缓存和导出文件保存在 Host 提供的私有数据目录；导出任务副本保留至手动清理。
 - **文件：** 本地路径按 MiniMax Code 进程的文件权限访问，可以指向私有数据目录之外。`fablecut_frame` 会就地读取提供的绝对路径、`/media/…` 或 `/library/…` 来源；`fablecut_import_media` 和 `fablecut_analyze_reference` 会将提供路径中的支持素材复制到受管目录，原件保持原样。`fablecut_import_project` 会读取用户提供文件夹中的 `project.json` 与引用素材，并将资源复制到本安装的数据区。工程与导出结果写入私有数据目录。
-- **网络：** 编辑器和 MCP 使用 Host 分配的本机地址。HTTPS 导入访问你提供的 URL；可选字体功能访问 `fonts.googleapis.com`、`fonts.gstatic.com`，可选背景移除访问 `cdn.jsdelivr.net`。独立导出与外部网络隔离。
+- **网络：** 编辑器和 MCP 使用 Host 分配的本机地址。用户发起的 HTTPS 导入访问你提供的 URL；可选字体功能访问 `fonts.googleapis.com`、`fonts.gstatic.com`。独立导出与外部网络隔离。
 - **进程：** 媒体处理调用 `ffmpeg`、`ffprobe`；独立导出由 Agent 启动并管理 Node、Chrome 或 Edge 后台任务。
 - **Agent 与会话：** Agent 回合由你在聊天中发起。插件提供 MCP 工具，未声明 `agentAccess`，不会读取聊天内容或其他会话；所有会话共用当前打开的工程。
 - **Host 数据与设备：** Host 配置、凭据、私有日志、会话数据库和麦克风均位于访问范围之外。

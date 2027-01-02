@@ -20,6 +20,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
@@ -31,13 +32,20 @@ const require = createRequire(import.meta.url);
 
 const read = (/** @type {string} */ name) => fs.readFileSync(path.join(CLIENT, name), 'utf8');
 
-/* The scratch files of this test live in their own folder, so they never mix
-   with the other tests' artifacts. */
-const SCRATCH_ROOT = path.resolve(PACKAGE_ROOT, '../../../.fablecut-acceptance/ui-icons');
-fs.mkdirSync(SCRATCH_ROOT, { recursive: true });
-process.env.FABLECUT_TEST_ROOT = path.join(SCRATCH_ROOT, 'test-runs');
-process.env.FABLECUT_DATA_DIR = path.join(SCRATCH_ROOT, 'vendor-data');
-fs.mkdirSync(process.env.FABLECUT_DATA_DIR, { recursive: true });
+/* The scratch files of this test live in their own isolated temp folder, so
+   they never mix with other tests' artifacts or write into the repository. */
+const TEST_BASE_DIR = process.env.FABLECUT_TEST_ROOT?.trim() || os.tmpdir();
+fs.mkdirSync(TEST_BASE_DIR, { recursive: true });
+const SCRATCH_DATA_DIR = fs.mkdtempSync(path.join(TEST_BASE_DIR, 'cutline-ui-icons-'));
+process.env.FABLECUT_DATA_DIR = SCRATCH_DATA_DIR;
+
+function cleanupScratch() {
+  try {
+    fs.rmSync(SCRATCH_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch { /* best-effort cleanup */ }
+}
+test.after(cleanupScratch);
+process.once('exit', cleanupScratch);
 
 const { startApp } = await import('./helpers.mjs');
 
