@@ -4894,8 +4894,11 @@ function insertSourceAtPlayhead() {
   if (!sourceEditTracks(m).some(Boolean)) { toastNoSourceTarget(); return; }
   if (state.playing) pause();
   if (state.source.playing) pauseSource();
-  pushUndo();
-  const { clip: c, at } = EDIT.insertAt(m, inn, duration, state.time, m.audioChannels === 0 ? 0 : undefined);
+  const snap = undoSnapshot();
+  const res = EDIT.insertAt(m, inn, duration, state.time, m.audioChannels === 0 ? 0 : undefined);
+  if (typeof res === "string") { toast(T(res)); return; }
+  pushUndo(snap);
+  const { clip: c, at } = res;
   if (c) selectClip(c.id);
   state.time = +(at + duration).toFixed(4);
   state.dirtyTimeline = true;
@@ -4921,8 +4924,11 @@ function replaceSourceAtPlayhead() {
   if (!sourceEditTracks(m).some(Boolean)) { toastNoSourceTarget(); return; }
   if (state.playing) pause();
   if (state.source.playing) pauseSource();
-  pushUndo();
-  const { clip: c, at } = EDIT.overwriteAt(m, inn, duration, state.time, m.audioChannels === 0 ? 0 : undefined);
+  const snap = undoSnapshot();
+  const res = EDIT.overwriteAt(m, inn, duration, state.time, m.audioChannels === 0 ? 0 : undefined);
+  if (typeof res === "string") { toast(T(res)); return; }
+  pushUndo(snap);
+  const { clip: c, at } = res;
   pruneSelection();
   if (c) selectClip(c.id);
   state.time = +(at + duration).toFixed(4);

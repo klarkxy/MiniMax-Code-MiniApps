@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import edit from '../miniapp/node/vendor/fablecut/edit-ops.js';
+
+const APP_JS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'miniapp', 'client', 'app.js');
 
 const source = { id: 'new', kind: 'video' };
 function timeline() {
@@ -30,4 +35,17 @@ test('overwrite above the split threshold preserves both tails', () => {
     assert.equal(tail.in, 4.06);
     assert.equal(edit.clipEnd(tail), 10);
   }
+});
+
+test('editor replaceSourceAtPlayhead handles string refusal from overwriteAt without NaN playhead', () => {
+  const src = fs.readFileSync(APP_JS, 'utf8');
+  const start = src.indexOf('function replaceSourceAtPlayhead()');
+  assert.ok(start > 0, 'replaceSourceAtPlayhead() is missing');
+  const body = src.slice(start, src.indexOf('\nfunction ', start + 1));
+  const overwriteIdx = body.indexOf('EDIT.overwriteAt(');
+  const guardIdx = body.indexOf('typeof res === "string"');
+  const pushUndoIdx = body.indexOf('pushUndo(');
+  const timeIdx = body.indexOf('state.time =');
+  assert.ok(overwriteIdx > 0 && guardIdx > overwriteIdx, 'overwriteAt result must be checked for string refusal');
+  assert.ok(guardIdx < pushUndoIdx && guardIdx < timeIdx, 'string refusal must return before pushUndo and state.time update');
 });

@@ -6,7 +6,18 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fixtureDir, PACKAGE_ROOT, FFMPEG_SKIP } from './helpers.mjs';
 import { findBrowser } from '../miniapp/node/vendor/fablecut/export-jobs.js';
-import { run, disposePreviews, snapshot } from '../miniapp/node/adapters/preview.mjs';
+import { run, disposePreviews, snapshot, resolveTaskkill } from '../miniapp/node/adapters/preview.mjs';
+
+test('resolveTaskkill falls back across SystemRoot, WINDIR, SystemDrive, default path, and PATH', () => {
+  assert.equal(resolveTaskkill({ SystemRoot: 'D:\\Win' }, () => false), 'D:\\Win\\System32\\taskkill.exe');
+  assert.equal(
+    resolveTaskkill({ SystemRoot: 'relative\\win', WINDIR: 'E:\\Windows' }, () => false),
+    'E:\\Windows\\System32\\taskkill.exe',
+  );
+  assert.equal(resolveTaskkill({ SystemDrive: 'C:' }, () => false), 'C:\\Windows\\System32\\taskkill.exe');
+  assert.equal(resolveTaskkill({}, p => p === 'C:\\Windows\\System32\\taskkill.exe'), 'C:\\Windows\\System32\\taskkill.exe');
+  assert.equal(resolveTaskkill({}, () => false), 'taskkill.exe');
+});
 
 test('sampling strategies, captions and version comparison use immutable timeline seconds', () => {
   const doc = { fps: 25, markers: [{ t: 0.1, label: 'cue' }], clips: [

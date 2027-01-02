@@ -275,22 +275,47 @@ async function removeWork(dataDir, folder, until) {
   }
 }
 
+export function resolveTaskkill(env = process.env, exists = fs.existsSync) {
+  for (const candidate of [env.SystemRoot, env.WINDIR, env.windir]) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed && path.win32.isAbsolute(trimmed)) {
+        return path.win32.join(trimmed, 'System32', 'taskkill.exe');
+      }
+    }
+  }
+  const drive = typeof env.SystemDrive === 'string' ? env.SystemDrive.trim() : '';
+  if (/^[a-z]:$/i.test(drive)) {
+    return path.win32.join(`${drive}\\Windows`, 'System32', 'taskkill.exe');
+  }
+  const defaultPath = 'C:\\Windows\\System32\\taskkill.exe';
+  if (exists(defaultPath)) return defaultPath;
+  return 'taskkill.exe';
+}
+
 // Only target a currently owned child, never a pid from a persisted job.
-function terminateWorker(child) {
+function terminateWorker(child, onTreeKillError) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform !== 'win32') {
     child.kill('SIGKILL');
     return;
   }
-  const root = process.env.SystemRoot || process.env.WINDIR;
-  if (!root || !path.isAbsolute(root)) {
-    child.kill('SIGKILL');
-    return;
+  const taskkill = resolveTaskkill();
+  const killEnv = childEnvironment();
+  if (!killEnv.PATH && typeof process.env.PATH === 'string' && process.env.PATH !== '') {
+    killEnv.PATH = process.env.PATH;
   }
-  const taskkill = path.join(root, 'System32', 'taskkill.exe');
-  execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 400, env: childEnvironment() }, error => {
-    if (error && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  });
+  try {
+    execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 400, env: killEnv }, error => {
+      if (error) {
+        onTreeKillError?.(error);
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    });
+  } catch (error) {
+    onTreeKillError?.(error);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
 }
 
 export async function disposePreviews(dataDir) {
@@ -354,7 +379,9 @@ export async function run(args, env) {
     cancelled = true;
     cleanupUntil = Date.now() + 1850;
     if (child.connected) child.disconnect();
-    timer = setTimeout(() => terminateWorker(child), 850);
+    timer = setTimeout(() => terminateWorker(child, error => {
+      env.context?.logger?.warn?.(`Preview process tree termination fell back to single-process kill: ${error.message}`);
+    }), 850);
   };
   const deadline = setTimeout(cancel, 210_000);
   const done = new Promise(resolve => {
