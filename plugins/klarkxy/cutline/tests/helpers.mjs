@@ -25,8 +25,8 @@ export const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.
 const EXPLICIT_TEST_ROOT = process.env.FABLECUT_TEST_ROOT?.trim() || '';
 const OWNED_FIXTURE_ROOT = EXPLICIT_TEST_ROOT
   ? null
-  : mkdtempSync(path.join(os.tmpdir(), 'cutline-test-runs-'));
-const FIXTURE_ROOT = EXPLICIT_TEST_ROOT || OWNED_FIXTURE_ROOT;
+  : path.resolve(mkdtempSync(path.join(os.tmpdir(), 'cutline-test-runs-')));
+const FIXTURE_ROOT = path.resolve(EXPLICIT_TEST_ROOT || OWNED_FIXTURE_ROOT);
 
 function cleanupOwnedFixtureRoot() {
   if (!OWNED_FIXTURE_ROOT) return;

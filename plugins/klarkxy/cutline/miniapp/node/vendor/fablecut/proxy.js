@@ -136,7 +136,7 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
     // cancelled or shut down while the probe ran
     if (stopped || j.state !== "running") {
       j.state = "cancelled";
-      jobs.delete(j.src);
+      if (jobs.get(j.src) === j) jobs.delete(j.src);
       finish();
       return;
     }
@@ -147,7 +147,7 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
       if (stopped || j.state !== "running") {
         try { fs.unlinkSync(part); } catch { }
         j.state = "cancelled";
-        jobs.delete(j.src);
+        if (jobs.get(j.src) === j) jobs.delete(j.src);
         finish();
         return;
       }
@@ -159,7 +159,7 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
         try { fs.unlinkSync(part); } catch { }
         if (stopped || j.state === "cancelled") {
           j.state = "cancelled";
-          jobs.delete(j.src);
+          if (jobs.get(j.src) === j) jobs.delete(j.src);
         } else {
           j.state = "failed";
           j.error = String(e.message || e).slice(0, 300);
@@ -176,7 +176,7 @@ function createProxies({ dir, resolveSrc, probe, broadcast = () => { }, ffmpeg =
         if (stopped || j.state === "cancelled") {
           try { fs.unlinkSync(part); } catch { }
           j.state = "cancelled";
-          jobs.delete(j.src);
+          if (jobs.get(j.src) === j) jobs.delete(j.src);
           finish();
           return;
         }

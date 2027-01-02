@@ -202,9 +202,11 @@ function readBody(req) {
     });
   });
 }
-/** Claim a free filename under MEDIA_DIR with exclusive create (`wx`) so
- *  concurrent uploads with the same name never race or overwrite each other. */
-function reserveMediaPath(dir, name) {
+/** Atomically write uploaded bytes to a free filename under MEDIA_DIR with
+ *  exclusive create (`wx`) AFTER the request body has finished arriving, so
+ *  aborted uploads never leave 0-byte placeholders or delete concurrent outputs
+ *  (e.g. denoise) and concurrent uploads never race or overwrite each other. */
+function writeExclusiveMediaFile(dir, name, body) {
   fs.mkdirSync(dir, { recursive: true });
   const ext = path.extname(name), base = path.basename(name, ext);
   let i = 0;
@@ -213,7 +215,7 @@ function reserveMediaPath(dir, name) {
     i++;
     const target = path.join(dir, candidate);
     try {
-      fs.closeSync(fs.openSync(target, "wx"));
+      fs.writeFileSync(target, body, { flag: "wx" });
       return target;
     } catch (e) {
       if (e.code === "EEXIST") continue;
@@ -1026,10 +1028,9 @@ async function handleRequest(req, res) {
         sendJSON(res, 400, { error: refuseMessage(name, "the upload") });
         return;
       }
-      target = reserveMediaPath(MEDIA_DIR, name);
       const body = await readBody(req);
       if (req.aborted || res.destroyed) throw new Error("upload aborted");
-      await fs.promises.writeFile(target, body);
+      target = writeExclusiveMediaFile(MEDIA_DIR, name, body);
       await faststart(target);
       committed = true;
       sendJSON(res, 200, { ok: true, src: "/media/" + encodeURIComponent(path.basename(target)) });
